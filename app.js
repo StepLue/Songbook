@@ -18,7 +18,7 @@
     return { songs: [], songbooks: [], settings: defaultSettings() };
   }
   function defaultSettings() {
-    return { showTranslation: true, fontSize: 20, chordColor: '#1565c0', translationColor: '#2e7d32', notation: 'de' };
+    return { showTranslation: true, fontSize: 20, chordColor: '#1565c0', translationColor: '#2e7d32', notation: 'de', pageStep: 'full' };
   }
   function save() {
     try { localStorage.setItem(KEY, JSON.stringify(db)); }
@@ -126,7 +126,8 @@
   function render() {
     applySettings();
     app.innerHTML = '';
-    ({ library: renderLibrary, song: renderSong, editor: renderEditor, songbook: renderSongbook })[state.view]();
+    if (state.view !== 'song') { stopScroll(); releaseWake(); }
+    ({ library: renderLibrary, song: renderSong, editor: renderEditor, songbook: renderSongbook, paste: renderPaste })[state.view]();
   }
 
   // ---------- Bibliothek ----------
@@ -134,6 +135,7 @@
     history.length = 0;
     setHeader('Songbook', [
       btn('Importieren', () => $('#fileInput').click()),
+      btn('Text einfügen', () => go('paste')),
       btn('+ Song', () => go('editor', { id: null })),
       btn('⚙︎', openSettings)
     ]);
@@ -300,6 +302,8 @@
     if (parsed.meta.subtitle) head.appendChild(el('div', 'by', parsed.meta.subtitle));
     app.appendChild(head);
 
+    keepAwake();
+    if (scroll.on && scroll.song !== s) stopScroll();
     const ctx = chordContext(s, parsed);
     app.appendChild(renderControls(s, ctx));
     app.appendChild(renderSongBody(parsed, ctx));
@@ -386,8 +390,99 @@
     if (ctx.shapeKey) info.push('Griffe in ' + keyLabel(ctx.shapeKey));
     if (ctx.soundKey) info.push('klingt in ' + keyLabel(ctx.soundKey));
     if (ctx.c0) info.push('Original: Kapo ' + ctx.c0);
+
+    // Autoscroll
+    const sp = el('div', 'ctrl');
+    sp.appendChild(el('span', 'ctrlLabel', 'Autoscroll'));
+    const play = btn(scroll.on ? '⏸' : '▶', () => {
+      if (scroll.on) stopScroll(); else startScroll(s);
+      play.textContent = scroll.on ? '⏸' : '▶';
+      play.classList.toggle('on', scroll.on);
+    }, scroll.on ? 'on' : '');
+    sp.appendChild(play);
+    const spVal = el('span', 'ctrlValue', 'Tempo ' + (s.scrollSpeed || 3));
+    const setSpeed = d => () => {
+      s.scrollSpeed = Math.min(10, Math.max(1, (s.scrollSpeed || 3) + d));
+      spVal.textContent = 'Tempo ' + s.scrollSpeed; save();
+    };
+    sp.appendChild(btn('−', setSpeed(-1)));
+    sp.appendChild(spVal);
+    sp.appendChild(btn('+', setSpeed(1)));
+    bar.appendChild(sp);
+
     if (info.length) bar.appendChild(el('div', 'ctrlInfo', info.join('  ·  ')));
     return bar;
+  }
+
+  // ---------- Autoscroll ----------
+  const scroll = { on: false, song: null, last: 0, acc: 0, raf: 0 };
+  function startScroll(song) {
+    scroll.on = true; scroll.song = song; scroll.last = 0; scroll.acc = 0;
+    const step = ts => {
+      if (!scroll.on) return;
+      if (scroll.last) {
+        const pxPerSec = 6 + (scroll.song.scrollSpeed || 3) * 7; // Tempo 1 ≈ 13 px/s, 10 ≈ 76 px/s
+        scroll.acc += pxPerSec * (ts - scroll.last) / 1000;
+        const whole = Math.floor(scroll.acc);
+        if (whole >= 1) { window.scrollBy(0, whole); scroll.acc -= whole; }
+        if (atBottom()) { stopScroll(); updatePlayButton(); return; }
+      }
+      scroll.last = ts;
+      scroll.raf = requestAnimationFrame(step);
+    };
+    scroll.raf = requestAnimationFrame(step);
+  }
+  function stopScroll() { scroll.on = false; cancelAnimationFrame(scroll.raf); }
+  function updatePlayButton() {
+    document.querySelectorAll('.controls .ctrl button').forEach(b => {
+      if (b.textContent === '⏸') { b.textContent = '▶'; b.classList.remove('on'); }
+    });
+  }
+  const atBottom = () => window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4;
+  const atTop = () => window.scrollY <= 2;
+
+  // Bildschirm während der Songansicht wach halten
+  let wake = null;
+  async function keepAwake() {
+    try { if ('wakeLock' in navigator && !wake) wake = await navigator.wakeLock.request('screen'); }
+    catch (e) { wake = null; }
+  }
+  function releaseWake() { if (wake) { wake.release().catch(() => {}); wake = null; } }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.view === 'song') { wake = null; keepAwake(); }
+  });
+
+  // ---------- Blätterpedal / Tastatur ----------
+  const NEXT_KEYS = ['ArrowDown', 'ArrowRight', 'PageDown', ' ', 'Spacebar', 'Enter'];
+  const PREV_KEYS = ['ArrowUp', 'ArrowLeft', 'PageUp'];
+  document.addEventListener('keydown', e => {
+    if (state.view !== 'song') return;
+    if ($('#dlg').open) return;
+    const tag = (e.target.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    const next = NEXT_KEYS.includes(e.key), prev = PREV_KEYS.includes(e.key);
+    if (!next && !prev) return;
+    e.preventDefault();
+    stopScroll(); updatePlayButton();
+    pageTurn(next ? 1 : -1);
+  });
+
+  function pageTurn(dir) {
+    const book = state.params.book && db.songbooks.find(b => b.id === state.params.book);
+    if (book) {
+      const idx = book.songIds.indexOf(state.params.id);
+      if (dir > 0 && atBottom() && book.songIds[idx + 1]) {
+        return go('song', { id: book.songIds[idx + 1], book: book.id }, false);
+      }
+      if (dir < 0 && atTop() && book.songIds[idx - 1]) {
+        go('song', { id: book.songIds[idx - 1], book: book.id }, false);
+        // beim Zurückblättern ans Ende des vorigen Songs springen
+        requestAnimationFrame(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        return;
+      }
+    }
+    const factor = db.settings.pageStep === 'half' ? 0.45 : 0.85;
+    window.scrollBy({ top: dir * window.innerHeight * factor, behavior: 'smooth' });
   }
 
   // ---------- Griffbild ----------
@@ -459,7 +554,7 @@
   }
   function segment(chord, text, ctx) {
     const s = el('span', 'seg');
-    const c = el('span', 'chord', chord ? displayChord(chord, ctx).text : '\u00a0');
+    const c = el('span', chord ? 'chord' : 'chord none', chord ? displayChord(chord, ctx).text : '\u200b');
     if (chord) c.addEventListener('click', () => showDiagram(chord, ctx));
     s.appendChild(c);
     s.appendChild(el('span', 'lyric', text || '\u00a0'));
@@ -547,6 +642,7 @@
     }, 'primary'));
     row.appendChild(btn('Abbrechen', back));
     if (s) {
+      row.appendChild(btn('Als .cho exportieren', () => exportSong(s)));
       row.appendChild(btn('Song löschen', async () => {
         if (!await confirmBox('Song löschen?', `„${s.title}“ wird endgültig gelöscht.`, 'Löschen')) return;
         db.songs = db.songs.filter(x => x !== s);
@@ -557,6 +653,154 @@
     wrap.appendChild(row);
     app.appendChild(wrap);
   }
+
+  // ---------- Text einfügen („Akkorde über dem Text“) ----------
+  function renderPaste() {
+    setHeader('Text einfügen', [], back);
+    const wrap = el('div', 'editor');
+
+    const fields = el('div', 'metaFields');
+    const field = (label, ph, type) => {
+      const l = el('label', 'metaField');
+      l.appendChild(el('span', '', label));
+      const i = el('input'); i.type = type || 'text'; i.placeholder = ph || '';
+      l.appendChild(i); fields.appendChild(l);
+      return i;
+    };
+    const fTitle = field('Titel'), fArtist = field('Künstler'), fAlbum = field('Album');
+    const fKey = field('Tonart', 'z. B. G'), fCapo = field('Kapo', '0', 'number');
+    fCapo.min = 0; fCapo.max = 11;
+    wrap.appendChild(fields);
+
+    const ta = el('textarea');
+    ta.placeholder = 'Hier den Song einfügen – Akkordzeilen über den Textzeilen.\nÜbersetzungen als Zeile mit ~ am Anfang.\n\nG              D        Em\nAbends sitz ich unten am See,';
+    ta.spellcheck = false;
+    ta.setAttribute('autocapitalize', 'off');
+    ta.setAttribute('autocorrect', 'off');
+    ta.style.minHeight = '35vh';
+    wrap.appendChild(ta);
+    wrap.appendChild(el('div', 'help',
+      'Tipp: Akkord- und Textzeilen müssen spaltengenau übereinander stehen (so wie auf den meisten Songseiten). ' +
+      'Abschnitte wie [Chorus], Refrain:, Strophe 1 werden erkannt, ebenso eine Zeile „Capo 2“. ' +
+      'Text, der schon im ChordPro-Format ist, wird unverändert übernommen.'));
+
+    const prevHead = el('h3', 'album', 'Vorschau');
+    const preview = el('div', 'previewBox');
+    wrap.appendChild(prevHead);
+    wrap.appendChild(preview);
+
+    let result = '';
+    const build = () => {
+      const raw = ta.value;
+      let body, found = {};
+      if (ChordPro.looksLikeChordPro(raw)) body = raw.trim();
+      else { const r = ChordPro.fromChordsOverText(raw); body = r.chordpro; found = r.meta; }
+      // gefundene Angaben vorschlagen, ohne Eingaben zu überschreiben
+      if (found.capo !== undefined && fCapo.value === '') fCapo.value = found.capo;
+      if (found.key && fKey.value === '') fKey.value = found.key;
+      const m = ChordPro.parse(body).meta;
+      const head = [];
+      const put = (k, v) => { if (v !== '' && v !== undefined && !new RegExp('\\{\\s*' + k + '\\s*:', 'i').test(body)) head.push('{' + k + ': ' + v + '}'); };
+      put('title', fTitle.value.trim() || m.title);
+      put('artist', fArtist.value.trim());
+      put('album', fAlbum.value.trim());
+      put('key', fKey.value.trim());
+      if (+fCapo.value > 0) put('capo', +fCapo.value);
+      result = (head.length ? head.join('\n') + '\n\n' : '') + body;
+      const parsed = ChordPro.parse(result);
+      preview.innerHTML = '';
+      if (!body) { preview.appendChild(el('div', 'empty', 'Noch kein Text eingefügt.')); return; }
+      const fake = { transpose: 0, capoNow: null };
+      preview.appendChild(renderSongBody(parsed, chordContext(fake, parsed)));
+    };
+    [ta, fTitle, fArtist, fAlbum, fKey, fCapo].forEach(i => i.addEventListener('input', build));
+    build();
+
+    const row = el('div', 'btnRow');
+    row.appendChild(btn('Als Song speichern', () => {
+      if (!ta.value.trim()) { toast('Bitte zuerst Text einfügen'); return; }
+      build();
+      const data = makeSong(result, fTitle.value.trim() || 'Ohne Titel');
+      const ns = Object.assign({ id: uid() }, data);
+      db.songs.push(ns); save(); toast('Song angelegt');
+      go('song', { id: ns.id }, false);
+    }, 'primary'));
+    row.appendChild(btn('Im Editor nachbearbeiten', () => {
+      if (!ta.value.trim()) { toast('Bitte zuerst Text einfügen'); return; }
+      build();
+      const ns = Object.assign({ id: uid() }, makeSong(result, fTitle.value.trim() || 'Ohne Titel'));
+      db.songs.push(ns); save();
+      go('editor', { id: ns.id }, false);
+    }));
+    row.appendChild(btn('Abbrechen', back));
+    wrap.appendChild(row);
+    app.appendChild(wrap);
+    setTimeout(() => fTitle.focus(), 50);
+  }
+
+  // ---------- Export / Backup ----------
+  const safeName = s => (s || 'Song').replace(/[\\/:*?"<>|#&']/g, '').replace(/\s+/g, ' ').trim();
+  async function shareOrDownload(filename, text, mime) {
+    const blob = new Blob([text], { type: mime });
+    try {
+      const file = new File([blob], filename, { type: mime });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: filename });
+        return;
+      }
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
+
+  function exportSong(s) {
+    const name = safeName([s.artist, s.title].filter(Boolean).join(' - ')) + '.cho';
+    shareOrDownload(name, s.content, 'text/plain');
+  }
+
+  function exportBackup() {
+    const d = new Date();
+    const stamp = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    const data = { app: 'Songbook', version: 1, exported: d.toISOString(), songs: db.songs, songbooks: db.songbooks, settings: db.settings };
+    shareOrDownload('Songbook-Backup-' + stamp + '.json', JSON.stringify(data, null, 1), 'application/json');
+  }
+
+  const backupInput = document.createElement('input');
+  backupInput.type = 'file';
+  backupInput.accept = '.json,application/json';
+  backupInput.hidden = true;
+  document.body.appendChild(backupInput);
+  backupInput.addEventListener('change', async e => {
+    const f = e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    let data;
+    try { data = JSON.parse(await f.text()); } catch (err) { alert('Die Datei ist kein gültiges Backup.'); return; }
+    if (!data || data.app !== 'Songbook' || !Array.isArray(data.songs)) { alert('Die Datei ist kein Songbook-Backup.'); return; }
+    const r = await dialog('Backup laden',
+      el('p', '', `Im Backup: ${data.songs.length} Songs, ${(data.songbooks || []).length} Songbooks.\n\n` +
+        '„Ergänzen“ fügt fehlende Songs hinzu und behält deine aktuellen. „Ersetzen“ löscht alles Aktuelle und lädt nur das Backup.'),
+      [['Abbrechen', null], ['Ersetzen', 'replace', 'danger'], ['Ergänzen', 'merge', 'primary']]);
+    if (!r) return;
+    if (r === 'replace') {
+      db.songs = data.songs;
+      db.songbooks = data.songbooks || [];
+      if (data.settings) db.settings = Object.assign(defaultSettings(), data.settings);
+    } else {
+      const ids = new Set(db.songs.map(s => s.id));
+      let n = 0;
+      data.songs.forEach(s => { if (!ids.has(s.id)) { db.songs.push(s); n++; } });
+      const bids = new Set(db.songbooks.map(b => b.id));
+      (data.songbooks || []).forEach(b => { if (!bids.has(b.id)) db.songbooks.push(b); });
+      toast(n + ' Songs ergänzt');
+    }
+    save(); go('library', {}, false);
+  });
 
   // ---------- Import ----------
   $('#fileInput').addEventListener('change', async e => {
@@ -603,7 +847,19 @@
       const o = el('option', '', t); o.value = v; o.selected = s.notation === v; sel.appendChild(o);
     });
     nl.appendChild(sel); box.appendChild(nl);
+    const pl = el('label'); pl.appendChild(el('span', '', 'Blätterpedal'));
+    const psel = el('select');
+    [['full', 'ganze Seite'], ['half', 'halbe Seite']].forEach(([v, t]) => {
+      const o = el('option', '', t); o.value = v; o.selected = (s.pageStep || 'full') === v; psel.appendChild(o);
+    });
+    pl.appendChild(psel); box.appendChild(pl);
+
+    box.appendChild(el('h3', 'album', 'Datensicherung'));
     box.appendChild(el('p', 'sub', db.songs.length + ' Songs · ' + db.songbooks.length + ' Songbooks gespeichert'));
+    const brow = el('div', 'btnRow');
+    brow.appendChild(btn('Backup sichern', () => { $('#dlg').close(); exportBackup(); }));
+    brow.appendChild(btn('Backup laden', () => { $('#dlg').close(); backupInput.click(); }));
+    box.appendChild(brow);
 
     const r = await dialog('Einstellungen', box,
       [['Standardfarben', 'reset'], ['Abbrechen', null], ['Übernehmen', 'ok', 'primary']]);
@@ -611,7 +867,7 @@
       const d = defaultSettings();
       s.chordColor = d.chordColor; s.translationColor = d.translationColor;
     } else if (r === 'ok') {
-      apply.forEach(f => f()); s.showTranslation = cb.checked; s.notation = sel.value;
+      apply.forEach(f => f()); s.showTranslation = cb.checked; s.notation = sel.value; s.pageStep = psel.value;
     } else return;
     save(); render();
   }
