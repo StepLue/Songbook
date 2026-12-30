@@ -1,6 +1,6 @@
 // Bei jeder neuen Version die Nummer erhöhen, damit das iPad aktualisiert
-const CACHE = 'songbook-v1';
-const FILES = ['./', 'index.html', 'style.css', 'app.js', 'chordpro.js', 'manifest.json',
+const CACHE = 'songbook-v2';
+const FILES = ['./', 'index.html', 'style.css', 'app.js', 'chordpro.js', 'chords.js', 'manifest.json',
   'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {

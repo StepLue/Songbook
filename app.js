@@ -18,7 +18,7 @@
     return { songs: [], songbooks: [], settings: defaultSettings() };
   }
   function defaultSettings() {
-    return { showTranslation: true, fontSize: 20, chordColor: '#1565c0', translationColor: '#2e7d32' };
+    return { showTranslation: true, fontSize: 20, chordColor: '#1565c0', translationColor: '#2e7d32', notation: 'de' };
   }
   function save() {
     try { localStorage.setItem(KEY, JSON.stringify(db)); }
@@ -298,11 +298,11 @@
     const by = [s.artist, s.album].filter(Boolean).join(' · ');
     if (by) head.appendChild(el('div', 'by', by));
     if (parsed.meta.subtitle) head.appendChild(el('div', 'by', parsed.meta.subtitle));
-    const info = [s.key && 'Tonart: ' + s.key, s.capo && 'Kapo: ' + s.capo + '. Bund'].filter(Boolean).join('   ·   ');
-    if (info) head.appendChild(el('div', 'info', info));
     app.appendChild(head);
 
-    app.appendChild(renderSongBody(parsed));
+    const ctx = chordContext(s, parsed);
+    app.appendChild(renderControls(s, ctx));
+    app.appendChild(renderSongBody(parsed, ctx));
 
     // Blättern innerhalb eines Songbooks
     const book = state.params.book && db.songbooks.find(b => b.id === state.params.book);
@@ -319,7 +319,106 @@
     }
   }
 
-  function renderSongBody(parsed) {
+  // ---------- Transponieren / Kapo ----------
+  // In der Datei stehen Griffe für {capo}. Klang = Griff + Kapo.
+  // Angezeigte Griffe = Datei-Griffe + Kapo(Datei) + Transponierung − Kapo(aktuell)
+  function chordContext(s, parsed) {
+    const names = [];
+    parsed.items.forEach(it => it.segments && it.segments.forEach(g => g.chord && names.push(g.chord)));
+    const germanB = Chords.isGermanFile(names);
+    const c0 = parsed.meta.capo || 0;
+    const t = s.transpose || 0;
+    const c = (s.capoNow === undefined || s.capoNow === null) ? c0 : s.capoNow;
+    const shift = c0 + t - c;
+    const key = parsed.meta.key;
+    const shapeKey = key ? Chords.shiftKey(key, shift, germanB) : '';
+    const soundKey = key ? Chords.shiftKey(key, c0 + t, germanB) : '';
+    return {
+      germanB, c0, t, c, shift, shapeKey, soundKey,
+      table: Chords.spellingFor(shapeKey || null),
+      notation: db.settings.notation,
+      defines: parsed.meta.defines || {}
+    };
+  }
+
+  function keyLabel(k) {
+    if (!k || db.settings.notation !== 'de') return k;
+    return k.replace(/^Bb/, '\u0000').replace(/^B/, 'H').replace('\u0000', 'B');
+  }
+
+  function displayChord(raw, ctx) {
+    const ch = Chords.parse(raw, ctx.germanB);
+    if (!ch) return { text: raw, ch: null };
+    let table = ctx.table;
+    if (ctx.shift === 0) {
+      // unverändert: Schreibweise der Datei beibehalten
+      table = /^[A-H]b/.test(raw) ? Chords.FLAT : /^[A-H]#/.test(raw) ? Chords.SHARP : Chords.COMMON;
+    }
+    const sh = Chords.shiftChord(ch, ctx.shift);
+    return { text: Chords.format(sh, table, ctx.notation), ch: sh, table };
+  }
+
+  function renderControls(s, ctx) {
+    const bar = el('div', 'controls');
+    const change = fn => () => {
+      const y = window.scrollY;
+      fn(); save(); render(); window.scrollTo(0, y);
+    };
+    const group = (label, value, minus, plus) => {
+      const g = el('div', 'ctrl');
+      g.appendChild(el('span', 'ctrlLabel', label));
+      g.appendChild(btn('−', minus));
+      g.appendChild(el('span', 'ctrlValue', value));
+      g.appendChild(btn('+', plus));
+      return g;
+    };
+    const tLabel = ctx.t > 0 ? '+' + ctx.t : String(ctx.t);
+    bar.appendChild(group('Transponieren', tLabel,
+      change(() => { s.transpose = Math.max(-11, ctx.t - 1); }),
+      change(() => { s.transpose = Math.min(11, ctx.t + 1); })));
+    bar.appendChild(group('Kapo', ctx.c ? ctx.c + '. Bund' : 'ohne',
+      change(() => { s.capoNow = Math.max(0, ctx.c - 1); }),
+      change(() => { s.capoNow = Math.min(11, ctx.c + 1); })));
+    if (ctx.t !== 0 || ctx.c !== ctx.c0) {
+      bar.appendChild(btn('Zurücksetzen', change(() => { s.transpose = 0; s.capoNow = null; })));
+    }
+    const info = [];
+    if (ctx.shapeKey) info.push('Griffe in ' + keyLabel(ctx.shapeKey));
+    if (ctx.soundKey) info.push('klingt in ' + keyLabel(ctx.soundKey));
+    if (ctx.c0) info.push('Original: Kapo ' + ctx.c0);
+    if (info.length) bar.appendChild(el('div', 'ctrlInfo', info.join('  ·  ')));
+    return bar;
+  }
+
+  // ---------- Griffbild ----------
+  function showDiagram(raw, ctx) {
+    const d = displayChord(raw, ctx);
+    if (!d.ch) { toast('Akkord „' + raw + '“ nicht erkannt'); return; }
+    const def = ctx.shift === 0 ? ctx.defines[raw] : null;
+    const list = Chords.voicings(d.ch, def);
+    let i = 0;
+    const box = el('div', 'diagramBox');
+    const pic = el('div', 'diagram');
+    const nav = el('div', 'diagramNav');
+    const prev = btn('‹', () => { i = (i - 1 + list.length) % list.length; draw(); });
+    const next = btn('›', () => { i = (i + 1) % list.length; draw(); });
+    const label = el('span', 'ctrlValue');
+    nav.append(prev, label, next);
+    box.appendChild(pic);
+    if (list.length > 1) box.appendChild(nav);
+    if (d.ch.bass !== null) {
+      box.appendChild(el('div', 'ctrlInfo',
+        'Basston: ' + Chords.noteName(d.ch.bass, d.table, ctx.notation) + ' (tiefste Saite)'));
+    }
+    function draw() {
+      pic.innerHTML = Chords.diagramSVG(list[i]);
+      label.textContent = 'Griff ' + (i + 1) + ' von ' + list.length;
+    }
+    draw();
+    dialog(d.text, box, [['Schließen', null, 'primary']]);
+  }
+
+  function renderSongBody(parsed, ctx) {
     const root = el('div', 'song');
     let target = root;
     for (const it of parsed.items) {
@@ -337,7 +436,7 @@
         case 'tab': target.appendChild(el('pre', 'tab', it.text)); break;
         case 'translation': target.appendChild(el('div', 'translation', it.text)); break;
         case 'line':
-          target.appendChild(renderLine(it.segments));
+          target.appendChild(renderLine(it.segments, ctx));
           if (it.translation) target.appendChild(el('div', 'translation', it.translation));
           break;
       }
@@ -347,21 +446,21 @@
 
   // Jeder Akkord bleibt mit dem ersten Wort danach verbunden,
   // die übrigen Wörter dürfen frei umbrechen.
-  function renderLine(segments) {
+  function renderLine(segments, ctx) {
     const line = el('div', 'line');
     if (!segments.some(s => s.chord)) line.classList.add('nochords');
     for (const seg of segments) {
       const words = seg.text.match(/\S*\s*/g).filter(w => w !== '');
       const first = words.shift() || '';
-      line.appendChild(segment(seg.chord, first));
-      words.forEach(w => line.appendChild(segment('', w)));
+      line.appendChild(segment(seg.chord, first, ctx));
+      words.forEach(w => line.appendChild(segment('', w, ctx)));
     }
     return line;
   }
-  function segment(chord, text) {
+  function segment(chord, text, ctx) {
     const s = el('span', 'seg');
-    const c = el('span', 'chord', chord || '\u00a0');
-    if (chord) c.dataset.chord = chord; // für Griffbilder (Etappe 2)
+    const c = el('span', 'chord', chord ? displayChord(chord, ctx).text : '\u00a0');
+    if (chord) c.addEventListener('click', () => showDiagram(chord, ctx));
     s.appendChild(c);
     s.appendChild(el('span', 'lyric', text || '\u00a0'));
     return s;
@@ -498,6 +597,12 @@
     const lab = el('label'); lab.appendChild(el('span', '', 'Übersetzung anzeigen'));
     const cb = el('input'); cb.type = 'checkbox'; cb.checked = s.showTranslation;
     lab.appendChild(cb); box.appendChild(lab);
+    const nl = el('label'); nl.appendChild(el('span', '', 'Schreibweise'));
+    const sel = el('select');
+    [['de', 'Deutsch (H, B)'], ['en', 'Englisch (B, Bb)']].forEach(([v, t]) => {
+      const o = el('option', '', t); o.value = v; o.selected = s.notation === v; sel.appendChild(o);
+    });
+    nl.appendChild(sel); box.appendChild(nl);
     box.appendChild(el('p', 'sub', db.songs.length + ' Songs · ' + db.songbooks.length + ' Songbooks gespeichert'));
 
     const r = await dialog('Einstellungen', box,
@@ -506,7 +611,7 @@
       const d = defaultSettings();
       s.chordColor = d.chordColor; s.translationColor = d.translationColor;
     } else if (r === 'ok') {
-      apply.forEach(f => f()); s.showTranslation = cb.checked;
+      apply.forEach(f => f()); s.showTranslation = cb.checked; s.notation = sel.value;
     } else return;
     save(); render();
   }
