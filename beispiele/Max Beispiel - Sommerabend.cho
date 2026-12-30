@@ -1,0 +1,21 @@
+{title: Sommerabend am See}
+{artist: Max Beispiel}
+{album: Unterwegs}
+{key: G}
+{capo: 2}
+
+{start_of_verse: Strophe 1}
+[G]Sitting by the [D]lake at [Em]night,
+~Ich sitz am Abend unten am See,
+[C]watching how the [G]sun goes [D]down.
+~und seh, wie die Sonne untergeht.
+{end_of_verse}
+
+{start_of_chorus}
+[C]La la la, [G]such a lovely [D]day,
+~La la la, ein schöner Tag,
+[C]just the way I [D]like it. [G]
+~so wie ich ihn mag.
+{end_of_chorus}
+
+{comment: Outro wie Refrain, langsamer}

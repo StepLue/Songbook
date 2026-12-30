@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Songbook">
+  <meta name="theme-color" content="#1f3a5f">
+  <title>Songbook</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="apple-touch-icon" href="icon-180.png">
+  <link rel="icon" href="icon-192.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header id="topbar">
+    <button id="btnBack" class="icon hidden" aria-label="Zurück">‹</button>
+    <h1 id="viewTitle">Songbook</h1>
+    <div id="topActions"></div>
+  </header>
+
+  <main id="app"></main>
+
+  <input type="file" id="fileInput" accept=".cho,.chopro,.chordpro,.crd,.pro,.txt,text/plain" multiple hidden>
+
+  <dialog id="dlg">
+    <form method="dialog" id="dlgForm">
+      <h2 id="dlgTitle"></h2>
+      <div id="dlgBody"></div>
+      <div class="dlgButtons" id="dlgButtons"></div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="hidden"></div>
+
+  <script src="chordpro.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

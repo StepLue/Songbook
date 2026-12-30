@@ -1,0 +1,519 @@
+// Songbook – Etappe 1
+(function () {
+  'use strict';
+
+  // ---------- Speicher ----------
+  const KEY = 'songbook.v1';
+  const db = load();
+
+  function load() {
+    try {
+      const d = JSON.parse(localStorage.getItem(KEY));
+      if (d && d.songs) {
+        d.songbooks = d.songbooks || [];
+        d.settings = Object.assign(defaultSettings(), d.settings || {});
+        return d;
+      }
+    } catch (e) { /* leer */ }
+    return { songs: [], songbooks: [], settings: defaultSettings() };
+  }
+  function defaultSettings() {
+    return { showTranslation: true, fontSize: 20, chordColor: '#1565c0', translationColor: '#2e7d32' };
+  }
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(db)); }
+    catch (e) { alert('Speichern fehlgeschlagen: ' + e.message); }
+  }
+  // Safari soll die Daten nicht automatisch löschen
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const cmp = (a, b) => (a || '').localeCompare(b || '', 'de', { sensitivity: 'base', numeric: true });
+  const songById = id => db.songs.find(s => s.id === id);
+
+  function makeSong(content, fallbackTitle) {
+    const { meta } = ChordPro.parse(content);
+    return {
+      title: meta.title || fallbackTitle || 'Ohne Titel',
+      artist: meta.artist || '',
+      album: meta.album || '',
+      key: meta.key || '',
+      capo: meta.capo || 0,
+      content,
+      updated: Date.now()
+    };
+  }
+
+  // ---------- Hilfen ----------
+  const $ = s => document.querySelector(s);
+  const app = $('#app');
+  function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+  function btn(text, onClick, cls) {
+    const b = el('button', cls || '', text);
+    b.type = 'button';
+    b.addEventListener('click', onClick);
+    return b;
+  }
+  function toast(msg) {
+    const t = $('#toast');
+    t.textContent = msg;
+    t.classList.remove('hidden');
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => t.classList.add('hidden'), 2200);
+  }
+  function setHeader(title, actions, onBack) {
+    $('#viewTitle').textContent = title;
+    const back = $('#btnBack');
+    back.classList.toggle('hidden', !onBack);
+    back.onclick = onBack || null;
+    const box = $('#topActions');
+    box.innerHTML = '';
+    (actions || []).forEach(a => box.appendChild(a));
+  }
+  function applySettings() {
+    const s = db.settings, r = document.documentElement.style;
+    r.setProperty('--lyricSize', s.fontSize + 'px');
+    r.setProperty('--chord', s.chordColor);
+    r.setProperty('--translation', s.translationColor);
+    document.body.classList.toggle('noTranslation', !s.showTranslation);
+  }
+
+  // Dialog: liefert Promise mit dem gewählten Button-Wert
+  function dialog(title, bodyEl, buttons) {
+    return new Promise(resolve => {
+      const d = $('#dlg');
+      $('#dlgTitle').textContent = title;
+      const body = $('#dlgBody'); body.innerHTML = '';
+      if (bodyEl) body.appendChild(bodyEl);
+      const box = $('#dlgButtons'); box.innerHTML = '';
+      buttons.forEach(([label, value, cls]) => {
+        box.appendChild(btn(label, () => { d.close(); resolve(value); }, cls));
+      });
+      d.oncancel = () => resolve(null);
+      d.showModal();
+    });
+  }
+  async function askText(title, value) {
+    const inp = el('input'); inp.type = 'text'; inp.value = value || '';
+    setTimeout(() => inp.focus(), 50);
+    const r = await dialog(title, inp, [['Abbrechen', null], ['OK', 'ok', 'primary']]);
+    return r === 'ok' ? inp.value.trim() : null;
+  }
+  async function confirmBox(title, text, okLabel) {
+    const r = await dialog(title, el('p', '', text), [['Abbrechen', null], [okLabel || 'OK', 'ok', 'danger']]);
+    return r === 'ok';
+  }
+
+  // ---------- Navigation ----------
+  let state = { tab: 'songs', search: '' };
+  const history = [];
+  function go(view, params, push = true) {
+    if (push && state.view) history.push({ view: state.view, params: state.params });
+    state.view = view; state.params = params || {};
+    window.scrollTo(0, 0);
+    render();
+  }
+  function back() {
+    const h = history.pop();
+    if (h) { state.view = h.view; state.params = h.params; render(); }
+    else go('library', {}, false);
+  }
+  function render() {
+    applySettings();
+    app.innerHTML = '';
+    ({ library: renderLibrary, song: renderSong, editor: renderEditor, songbook: renderSongbook })[state.view]();
+  }
+
+  // ---------- Bibliothek ----------
+  function renderLibrary() {
+    history.length = 0;
+    setHeader('Songbook', [
+      btn('Importieren', () => $('#fileInput').click()),
+      btn('+ Song', () => go('editor', { id: null })),
+      btn('⚙︎', openSettings)
+    ]);
+
+    const tabs = el('div', 'tabs');
+    [['songs', 'Songs'], ['books', 'Songbooks']].forEach(([k, l]) => {
+      tabs.appendChild(btn(l, () => { state.tab = k; render(); }, state.tab === k ? 'on' : ''));
+    });
+    app.appendChild(tabs);
+
+    if (state.tab === 'songs') renderSongList(); else renderBookList();
+  }
+
+  function renderSongList() {
+    const search = el('input', 'search');
+    search.type = 'search';
+    search.placeholder = 'Suchen nach Titel, Künstler, Album …';
+    search.value = state.search;
+    app.appendChild(search);
+    const box = el('div');
+    app.appendChild(box);
+
+    const draw = () => {
+      box.innerHTML = '';
+      const q = state.search.toLowerCase();
+      const songs = db.songs.filter(s => !q ||
+        [s.title, s.artist, s.album].some(v => (v || '').toLowerCase().includes(q)));
+
+      if (!db.songs.length) {
+        box.appendChild(el('div', 'empty',
+          'Noch keine Songs.\nTippe auf „Importieren“, um .cho- oder .txt-Dateien zu laden,\noder auf „+ Song“, um einen Song einzugeben.'));
+        box.firstChild.style.whiteSpace = 'pre-line';
+        return;
+      }
+      if (!songs.length) { box.appendChild(el('div', 'empty', 'Nichts gefunden.')); return; }
+
+      // Künstler → Album → Titel
+      songs.sort((a, b) => cmp(a.artist, b.artist) || cmp(a.album, b.album) || cmp(a.title, b.title));
+      let artist = null, album = null, list = null;
+      for (const s of songs) {
+        if (s.artist !== artist) {
+          artist = s.artist; album = undefined;
+          box.appendChild(el('h3', 'artist', artist || 'Unbekannter Künstler'));
+        }
+        if (s.album !== album) {
+          album = s.album;
+          if (album) box.appendChild(el('div', 'album', album));
+          list = el('div', 'list');
+          box.appendChild(list);
+        }
+        list.appendChild(songRow(s, () => go('song', { id: s.id })));
+      }
+    };
+    search.addEventListener('input', () => { state.search = search.value; draw(); });
+    draw();
+  }
+
+  function songRow(s, onClick, extra) {
+    const r = el('div', 'row');
+    const m = el('div', 'main');
+    m.appendChild(el('div', 'title', s.title));
+    if (extra) m.appendChild(el('div', 'sub', [s.artist, s.album].filter(Boolean).join(' · ')));
+    r.appendChild(m);
+    const tags = [s.key && 'Tonart ' + s.key, s.capo && 'Kapo ' + s.capo].filter(Boolean).join(' · ');
+    if (tags) r.appendChild(el('span', 'tag', tags));
+    if (extra) extra.forEach(b => r.appendChild(b));
+    r.addEventListener('click', e => { if (e.target.tagName !== 'BUTTON') onClick(); });
+    return r;
+  }
+
+  function renderBookList() {
+    app.appendChild(btn('+ Neues Songbook', async () => {
+      const name = await askText('Neues Songbook');
+      if (!name) return;
+      db.songbooks.push({ id: uid(), name, songIds: [] });
+      save(); render();
+    }, 'primary'));
+    app.appendChild(el('div', 'spacer'));
+
+    if (!db.songbooks.length) {
+      app.appendChild(el('div', 'empty', 'Noch keine Songbooks. Lege eins an und füge dann Songs über die Song-Ansicht hinzu.'));
+      return;
+    }
+    const list = el('div', 'list');
+    [...db.songbooks].sort((a, b) => cmp(a.name, b.name)).forEach(b => {
+      const r = el('div', 'row');
+      const m = el('div', 'main');
+      m.appendChild(el('div', 'title', b.name));
+      r.appendChild(m);
+      r.appendChild(el('span', 'tag', b.songIds.length + ' Songs'));
+      r.addEventListener('click', () => go('songbook', { id: b.id }));
+      list.appendChild(r);
+    });
+    app.appendChild(list);
+  }
+
+  // ---------- Songbook ----------
+  function renderSongbook() {
+    const book = db.songbooks.find(b => b.id === state.params.id);
+    if (!book) return go('library', {}, false);
+    book.songIds = book.songIds.filter(id => songById(id));
+
+    setHeader(book.name, [
+      btn('Umbenennen', async () => {
+        const n = await askText('Songbook umbenennen', book.name);
+        if (n) { book.name = n; save(); render(); }
+      }),
+      btn('Löschen', async () => {
+        if (await confirmBox('Songbook löschen?', `„${book.name}“ wird gelöscht. Die Songs selbst bleiben erhalten.`, 'Löschen')) {
+          db.songbooks = db.songbooks.filter(b => b !== book); save(); back();
+        }
+      })
+    ], back);
+
+    if (!book.songIds.length) {
+      app.appendChild(el('div', 'empty', 'Dieses Songbook ist leer. Öffne einen Song und tippe auf „+ Songbook“.'));
+      return;
+    }
+    const list = el('div', 'list');
+    book.songIds.forEach((id, i) => {
+      const s = songById(id);
+      const move = d => () => {
+        const j = i + d;
+        if (j < 0 || j >= book.songIds.length) return;
+        [book.songIds[i], book.songIds[j]] = [book.songIds[j], book.songIds[i]];
+        save(); render();
+      };
+      const nr = el('span', 'tag', (i + 1) + '.');
+      const row = songRow(s, () => go('song', { id, book: book.id }), [
+        btn('↑', move(-1)), btn('↓', move(1)),
+        btn('✕', () => { book.songIds.splice(i, 1); save(); render(); })
+      ]);
+      row.insertBefore(nr, row.firstChild);
+      list.appendChild(row);
+    });
+    app.appendChild(list);
+  }
+
+  // ---------- Song-Ansicht ----------
+  function renderSong() {
+    const s = songById(state.params.id);
+    if (!s) return back();
+    const parsed = ChordPro.parse(s.content);
+    const hasTranslation = parsed.items.some(i => i.translation || i.kind === 'translation');
+
+    const actions = [];
+    if (hasTranslation) {
+      actions.push(btn('Übersetzung', () => {
+        db.settings.showTranslation = !db.settings.showTranslation; save(); render();
+      }, db.settings.showTranslation ? 'on' : ''));
+    }
+    actions.push(
+      btn('A−', () => { db.settings.fontSize = Math.max(12, db.settings.fontSize - 2); save(); applySettings(); }),
+      btn('A+', () => { db.settings.fontSize = Math.min(44, db.settings.fontSize + 2); save(); applySettings(); }),
+      btn('+ Songbook', () => addToSongbook(s)),
+      btn('Bearbeiten', () => go('editor', { id: s.id }))
+    );
+    setHeader(s.title, actions, back);
+
+    const head = el('div', 'songHead');
+    head.appendChild(el('h2', '', s.title));
+    const by = [s.artist, s.album].filter(Boolean).join(' · ');
+    if (by) head.appendChild(el('div', 'by', by));
+    if (parsed.meta.subtitle) head.appendChild(el('div', 'by', parsed.meta.subtitle));
+    const info = [s.key && 'Tonart: ' + s.key, s.capo && 'Kapo: ' + s.capo + '. Bund'].filter(Boolean).join('   ·   ');
+    if (info) head.appendChild(el('div', 'info', info));
+    app.appendChild(head);
+
+    app.appendChild(renderSongBody(parsed));
+
+    // Blättern innerhalb eines Songbooks
+    const book = state.params.book && db.songbooks.find(b => b.id === state.params.book);
+    if (book) {
+      const idx = book.songIds.indexOf(s.id);
+      const nav = el('div', 'songNav');
+      const prev = book.songIds[idx - 1], next = book.songIds[idx + 1];
+      const b1 = btn(prev ? '‹ ' + songById(prev).title : '', () => go('song', { id: prev, book: book.id }, false));
+      const b2 = btn(next ? songById(next).title + ' ›' : '', () => go('song', { id: next, book: book.id }, false));
+      b1.style.visibility = prev ? 'visible' : 'hidden';
+      b2.style.visibility = next ? 'visible' : 'hidden';
+      nav.append(b1, b2);
+      app.appendChild(nav);
+    }
+  }
+
+  function renderSongBody(parsed) {
+    const root = el('div', 'song');
+    let target = root;
+    for (const it of parsed.items) {
+      switch (it.kind) {
+        case 'sectionStart': {
+          const sec = el('div', 'section ' + it.type);
+          if (it.label) sec.appendChild(el('div', 'label', it.label));
+          root.appendChild(sec);
+          target = sec;
+          break;
+        }
+        case 'sectionEnd': target = root; break;
+        case 'empty': target.appendChild(el('div', 'spacer')); break;
+        case 'comment': target.appendChild(el('div', 'comment', it.text)); break;
+        case 'tab': target.appendChild(el('pre', 'tab', it.text)); break;
+        case 'translation': target.appendChild(el('div', 'translation', it.text)); break;
+        case 'line':
+          target.appendChild(renderLine(it.segments));
+          if (it.translation) target.appendChild(el('div', 'translation', it.translation));
+          break;
+      }
+    }
+    return root;
+  }
+
+  // Jeder Akkord bleibt mit dem ersten Wort danach verbunden,
+  // die übrigen Wörter dürfen frei umbrechen.
+  function renderLine(segments) {
+    const line = el('div', 'line');
+    if (!segments.some(s => s.chord)) line.classList.add('nochords');
+    for (const seg of segments) {
+      const words = seg.text.match(/\S*\s*/g).filter(w => w !== '');
+      const first = words.shift() || '';
+      line.appendChild(segment(seg.chord, first));
+      words.forEach(w => line.appendChild(segment('', w)));
+    }
+    return line;
+  }
+  function segment(chord, text) {
+    const s = el('span', 'seg');
+    const c = el('span', 'chord', chord || '\u00a0');
+    if (chord) c.dataset.chord = chord; // für Griffbilder (Etappe 2)
+    s.appendChild(c);
+    s.appendChild(el('span', 'lyric', text || '\u00a0'));
+    return s;
+  }
+
+  async function addToSongbook(song) {
+    const box = el('div', 'pick');
+    if (!db.songbooks.length) box.appendChild(el('p', '', 'Noch kein Songbook vorhanden.'));
+    const checks = [];
+    [...db.songbooks].sort((a, b) => cmp(a.name, b.name)).forEach(b => {
+      const lab = el('label');
+      lab.appendChild(el('span', '', b.name));
+      const cb = el('input'); cb.type = 'checkbox'; cb.checked = b.songIds.includes(song.id);
+      lab.appendChild(cb);
+      box.appendChild(lab);
+      checks.push([b, cb]);
+    });
+    const r = await dialog('Zu Songbook hinzufügen', box,
+      [['Neues Songbook …', 'new'], ['Abbrechen', null], ['Übernehmen', 'ok', 'primary']]);
+    if (r === 'new') {
+      const name = await askText('Neues Songbook');
+      if (name) {
+        db.songbooks.push({ id: uid(), name, songIds: [song.id] });
+        save(); toast('Zu „' + name + '“ hinzugefügt');
+      }
+      return;
+    }
+    if (r !== 'ok') return;
+    checks.forEach(([b, cb]) => {
+      const has = b.songIds.includes(song.id);
+      if (cb.checked && !has) b.songIds.push(song.id);
+      if (!cb.checked && has) b.songIds = b.songIds.filter(id => id !== song.id);
+    });
+    save(); toast('Songbooks aktualisiert');
+  }
+
+  // ---------- Editor ----------
+  const TEMPLATE = `{title: }
+{artist: }
+{album: }
+{key: }
+{capo: 0}
+
+{start_of_verse: Strophe 1}
+[G]Erste Zeile mit [D]Akkorden
+~Übersetzung (optional)
+{end_of_verse}
+
+{start_of_chorus}
+[C]Refrain [G]hier
+{end_of_chorus}
+`;
+
+  function renderEditor() {
+    const s = state.params.id ? songById(state.params.id) : null;
+    setHeader(s ? 'Bearbeiten' : 'Neuer Song', [], back);
+
+    const wrap = el('div', 'editor');
+    const ta = el('textarea');
+    ta.value = s ? s.content : TEMPLATE;
+    ta.spellcheck = false;
+    ta.setAttribute('autocapitalize', 'off');
+    ta.setAttribute('autocorrect', 'off');
+    wrap.appendChild(ta);
+
+    const help = el('div', 'help');
+    help.innerHTML =
+      'Akkorde in eckigen Klammern direkt vor die Silbe: <code>[Am]Text</code> · ' +
+      'Übersetzung als eigene Zeile mit <code>~</code> am Anfang · ' +
+      'Angaben in geschweiften Klammern: <code>{title: }</code> <code>{artist: }</code> <code>{album: }</code> ' +
+      '<code>{key: }</code> <code>{capo: }</code> · Abschnitte: <code>{start_of_chorus}</code> … <code>{end_of_chorus}</code>, ' +
+      'ebenso <code>verse</code>, <code>bridge</code>, <code>tab</code> · Hinweis: <code>{comment: }</code>';
+    wrap.appendChild(help);
+
+    const row = el('div', 'btnRow');
+    row.appendChild(btn('Speichern', () => {
+      const data = makeSong(ta.value);
+      if (s) { Object.assign(s, data); save(); toast('Gespeichert'); back(); }
+      else {
+        const ns = Object.assign({ id: uid() }, data);
+        db.songs.push(ns); save(); toast('Song angelegt');
+        go('song', { id: ns.id }, false);
+      }
+    }, 'primary'));
+    row.appendChild(btn('Abbrechen', back));
+    if (s) {
+      row.appendChild(btn('Song löschen', async () => {
+        if (!await confirmBox('Song löschen?', `„${s.title}“ wird endgültig gelöscht.`, 'Löschen')) return;
+        db.songs = db.songs.filter(x => x !== s);
+        db.songbooks.forEach(b => b.songIds = b.songIds.filter(id => id !== s.id));
+        save(); toast('Gelöscht'); go('library', {}, false);
+      }, 'danger'));
+    }
+    wrap.appendChild(row);
+    app.appendChild(wrap);
+  }
+
+  // ---------- Import ----------
+  $('#fileInput').addEventListener('change', async e => {
+    const files = [...e.target.files];
+    e.target.value = '';
+    let added = 0, replaced = 0, skipped = 0;
+    for (const f of files) {
+      let text;
+      try { text = await f.text(); } catch (err) { skipped++; continue; }
+      const data = makeSong(text, f.name.replace(/\.[^.]+$/, ''));
+      const existing = db.songs.find(x => cmp(x.title, data.title) === 0 && cmp(x.artist, data.artist) === 0);
+      if (existing) {
+        const ok = await confirmBox('Song schon vorhanden',
+          `„${data.title}“${data.artist ? ' von ' + data.artist : ''} gibt es bereits. Ersetzen?`, 'Ersetzen');
+        if (ok) { Object.assign(existing, data); replaced++; } else skipped++;
+      } else {
+        db.songs.push(Object.assign({ id: uid() }, data)); added++;
+      }
+    }
+    save();
+    toast([added && added + ' neu', replaced && replaced + ' ersetzt', skipped && skipped + ' übersprungen']
+      .filter(Boolean).join(', ') || 'Nichts importiert');
+    state.tab = 'songs';
+    render();
+  });
+
+  // ---------- Einstellungen ----------
+  async function openSettings() {
+    const s = db.settings;
+    const box = el('div');
+    const color = (label, keyName) => {
+      const lab = el('label'); lab.appendChild(el('span', '', label));
+      const inp = el('input'); inp.type = 'color'; inp.value = s[keyName];
+      lab.appendChild(inp); box.appendChild(lab);
+      return () => { s[keyName] = inp.value; };
+    };
+    const apply = [color('Farbe Akkorde', 'chordColor'), color('Farbe Übersetzung', 'translationColor')];
+    const lab = el('label'); lab.appendChild(el('span', '', 'Übersetzung anzeigen'));
+    const cb = el('input'); cb.type = 'checkbox'; cb.checked = s.showTranslation;
+    lab.appendChild(cb); box.appendChild(lab);
+    box.appendChild(el('p', 'sub', db.songs.length + ' Songs · ' + db.songbooks.length + ' Songbooks gespeichert'));
+
+    const r = await dialog('Einstellungen', box,
+      [['Standardfarben', 'reset'], ['Abbrechen', null], ['Übernehmen', 'ok', 'primary']]);
+    if (r === 'reset') {
+      const d = defaultSettings();
+      s.chordColor = d.chordColor; s.translationColor = d.translationColor;
+    } else if (r === 'ok') {
+      apply.forEach(f => f()); s.showTranslation = cb.checked;
+    } else return;
+    save(); render();
+  }
+
+  // ---------- Start ----------
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+  }
+  go('library', {}, false);
+})();
