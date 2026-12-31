@@ -11,14 +11,15 @@
       const d = JSON.parse(localStorage.getItem(KEY));
       if (d && d.songs) {
         d.songbooks = d.songbooks || [];
+        d.notes = d.notes || {};
         d.settings = Object.assign(defaultSettings(), d.settings || {});
         return d;
       }
     } catch (e) { /* leer */ }
-    return { songs: [], songbooks: [], settings: defaultSettings() };
+    return { songs: [], songbooks: [], notes: {}, settings: defaultSettings() };
   }
   function defaultSettings() {
-    return { showTranslation: true, fontSize: 20, chordColor: '#1565c0', translationColor: '#2e7d32', notation: 'de', pageStep: 'full' };
+    return { showTranslation: true, fontSize: 20, chordColor: '#1565c0', translationColor: '#2e7d32', notation: 'de', pageStep: 'full', a4: 440 };
   }
   function save() {
     try { localStorage.setItem(KEY, JSON.stringify(db)); }
@@ -126,8 +127,11 @@
   function render() {
     applySettings();
     app.innerHTML = '';
-    if (state.view !== 'song') { stopScroll(); releaseWake(); }
-    ({ library: renderLibrary, song: renderSong, editor: renderEditor, songbook: renderSongbook, paste: renderPaste })[state.view]();
+    if (state.view !== 'song') { stopScroll(); releaseWake(); state.notesMode = false; }
+    if (state.view !== 'tools') stopAudio();
+    if (notesCtl) { notesCtl.destroy(); notesCtl = null; }
+    $('#notesPalette').classList.add('hidden');
+    ({ library: renderLibrary, song: renderSong, editor: renderEditor, songbook: renderSongbook, paste: renderPaste, tools: renderTools })[state.view]();
   }
 
   // ---------- Bibliothek ----------
@@ -137,6 +141,7 @@
       btn('Importieren', () => $('#fileInput').click()),
       btn('Text einfügen', () => go('paste')),
       btn('+ Song', () => go('editor', { id: null })),
+      btn('Stimmgerät', () => go('tools', { tab: 'tuner' })),
       btn('⚙︎', openSettings)
     ]);
 
@@ -290,6 +295,8 @@
     actions.push(
       btn('A−', () => { db.settings.fontSize = Math.max(12, db.settings.fontSize - 2); save(); applySettings(); }),
       btn('A+', () => { db.settings.fontSize = Math.min(44, db.settings.fontSize + 2); save(); applySettings(); }),
+      btn('✏︎ Notizen', () => setNotesMode(!state.notesMode), state.notesMode ? 'on' : ''),
+      btn('Stimmgerät', () => go('tools', { tab: 'tuner' })),
       btn('+ Songbook', () => addToSongbook(s)),
       btn('Bearbeiten', () => go('editor', { id: s.id }))
     );
@@ -306,7 +313,9 @@
     if (scroll.on && scroll.song !== s) stopScroll();
     const ctx = chordContext(s, parsed);
     app.appendChild(renderControls(s, ctx));
-    app.appendChild(renderSongBody(parsed, ctx));
+    const body = renderSongBody(parsed, ctx);
+    app.appendChild(body);
+    attachNotes(body, s);
 
     // Blättern innerhalb eines Songbooks
     const book = state.params.book && db.songbooks.find(b => b.id === state.params.book);
@@ -611,27 +620,14 @@
 
   function renderEditor() {
     const s = state.params.id ? songById(state.params.id) : null;
-    setHeader(s ? 'Bearbeiten' : 'Neuer Song', [], back);
 
-    const wrap = el('div', 'editor');
     const ta = el('textarea');
     ta.value = s ? s.content : TEMPLATE;
     ta.spellcheck = false;
     ta.setAttribute('autocapitalize', 'off');
     ta.setAttribute('autocorrect', 'off');
-    wrap.appendChild(ta);
 
-    const help = el('div', 'help');
-    help.innerHTML =
-      'Akkorde in eckigen Klammern direkt vor die Silbe: <code>[Am]Text</code> · ' +
-      'Übersetzung als eigene Zeile mit <code>~</code> am Anfang · ' +
-      'Angaben in geschweiften Klammern: <code>{title: }</code> <code>{artist: }</code> <code>{album: }</code> ' +
-      '<code>{key: }</code> <code>{capo: }</code> · Abschnitte: <code>{start_of_chorus}</code> … <code>{end_of_chorus}</code>, ' +
-      'ebenso <code>verse</code>, <code>bridge</code>, <code>tab</code> · Hinweis: <code>{comment: }</code>';
-    wrap.appendChild(help);
-
-    const row = el('div', 'btnRow');
-    row.appendChild(btn('Speichern', () => {
+    const doSave = () => {
       const data = makeSong(ta.value);
       if (s) { Object.assign(s, data); save(); toast('Gespeichert'); back(); }
       else {
@@ -639,19 +635,128 @@
         db.songs.push(ns); save(); toast('Song angelegt');
         go('song', { id: ns.id }, false);
       }
-    }, 'primary'));
-    row.appendChild(btn('Abbrechen', back));
+    };
+    const doCancel = async () => {
+      const orig = s ? s.content : TEMPLATE;
+      if (ta.value !== orig && !await confirmBox('Änderungen verwerfen?', 'Deine Änderungen an diesem Song gehen verloren.', 'Verwerfen')) return;
+      back();
+    };
+    setHeader(s ? 'Bearbeiten' : 'Neuer Song', [btn('Abbrechen', doCancel), btn('Speichern', doSave, 'on')], null);
+
+    const wrap = el('div', 'editor');
+    wrap.appendChild(chordBar(ta));
+    wrap.appendChild(ta);
+
+    const help = el('div', 'help');
+    help.innerHTML =
+      'Cursor an die Stelle setzen, dann Akkord antippen: erst Grundton, dann Art (Dur, m, 7 …). ' +
+      'Die Zeile „Im Song“ fügt bereits benutzte Akkorde mit einem Tipp ein. · ' +
+      'Übersetzung als eigene Zeile mit <code>~</code> am Anfang · ' +
+      'Angaben: <code>{title: }</code> <code>{artist: }</code> <code>{album: }</code> <code>{key: }</code> <code>{capo: }</code> · ' +
+      'Markierten Text kannst du mit „Strophe“, „Refrain“ oder „Bridge“ als Abschnitt einrahmen.';
+    wrap.appendChild(help);
+
     if (s) {
+      const row = el('div', 'btnRow');
       row.appendChild(btn('Als .cho exportieren', () => exportSong(s)));
       row.appendChild(btn('Song löschen', async () => {
         if (!await confirmBox('Song löschen?', `„${s.title}“ wird endgültig gelöscht.`, 'Löschen')) return;
         db.songs = db.songs.filter(x => x !== s);
         db.songbooks.forEach(b => b.songIds = b.songIds.filter(id => id !== s.id));
+        Object.keys(db.notes).forEach(k => { if (k.endsWith(':' + s.id)) delete db.notes[k]; });
         save(); toast('Gelöscht'); go('library', {}, false);
       }, 'danger'));
+      wrap.appendChild(row);
     }
-    wrap.appendChild(row);
     app.appendChild(wrap);
+  }
+
+  // ---------- Akkordleiste im Editor ----------
+  const ROOTS = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
+  const SUFFIXES = [['', 'Dur'], ['m', 'm'], ['7', '7'], ['m7', 'm7'], ['maj7', 'maj7'],
+    ['sus2', 'sus2'], ['sus4', 'sus4'], ['add9', 'add9'], ['6', '6'], ['dim', 'dim'], ['aug', 'aug']];
+
+  function chordBar(ta) {
+    const de = db.settings.notation === 'de';
+    // Was in die Datei geschrieben wird (H bei deutscher Schreibweise, Bb immer eindeutig)
+    const fileRoot = r => (de && r === 'B') ? 'H' : r;
+    const label = r => de ? (r === 'B' ? 'H' : r === 'Bb' ? 'B' : r) : r;
+
+    const bar = el('div', 'chordBar');
+    let root = null;
+
+    const insert = (text, caretOffset) => {
+      const a = ta.selectionStart, b = ta.selectionEnd;
+      ta.setRangeText(text, a, b, 'end');
+      if (caretOffset !== undefined) ta.selectionStart = ta.selectionEnd = a + caretOffset;
+      ta.dispatchEvent(new Event('input'));
+    };
+    const wrapSel = (type) => {
+      const a = ta.selectionStart, b = ta.selectionEnd;
+      const sel = ta.value.slice(a, b);
+      const before = (a > 0 && ta.value[a - 1] !== '\n') ? '\n' : '';
+      const text = before + '{start_of_' + type + '}\n' + (sel || '') + (sel.endsWith('\n') || !sel ? '' : '\n') + '{end_of_' + type + '}\n';
+      ta.setRangeText(text, a, b, 'end');
+      if (!sel) ta.selectionStart = ta.selectionEnd = a + before.length + ('{start_of_' + type + '}\n').length;
+      ta.dispatchEvent(new Event('input'));
+    };
+    // Knopf, der der Textbox den Fokus nicht wegnimmt (Tastatur bleibt offen)
+    const kbtn = (text, fn, cls) => {
+      const b = el('button', cls || '', text);
+      b.type = 'button';
+      b.addEventListener('pointerdown', e => e.preventDefault());
+      b.addEventListener('mousedown', e => e.preventDefault());
+      b.addEventListener('click', fn);
+      return b;
+    };
+
+    const rowUsed = el('div', 'cbRow');
+    const rowRoots = el('div', 'cbRow');
+    const rowSuf = el('div', 'cbRow sufRow');
+    const rowTools = el('div', 'cbRow');
+
+    const drawUsed = () => {
+      rowUsed.innerHTML = '';
+      rowUsed.appendChild(el('span', 'cbLabel', 'Im Song'));
+      const used = [];
+      const re = /\[([^\]\s]+)\]/g;
+      let m;
+      while ((m = re.exec(ta.value)) !== null) if (!used.includes(m[1])) used.push(m[1]);
+      if (!used.length) rowUsed.appendChild(el('span', 'cbHint', 'noch keine Akkorde'));
+      used.slice(0, 24).forEach(c => rowUsed.appendChild(kbtn(c, () => insert('[' + c + ']'), 'chordBtn')));
+    };
+    rowRoots.appendChild(el('span', 'cbLabel', 'Grundton'));
+    const rootBtns = ROOTS.map(r => {
+      const b = kbtn(label(r), () => {
+        root = root === r ? null : r;
+        rootBtns.forEach(x => x.classList.toggle('on', x === b && root !== null));
+        rowSuf.classList.toggle('ready', root !== null);
+      });
+      rowRoots.appendChild(b);
+      return b;
+    });
+    rowSuf.appendChild(el('span', 'cbLabel', 'Art'));
+    SUFFIXES.forEach(([suf, lab]) => rowSuf.appendChild(kbtn(lab, () => {
+      if (!root) { toast('Erst einen Grundton antippen'); return; }
+      insert('[' + fileRoot(root) + suf + ']');
+    })));
+    rowTools.appendChild(el('span', 'cbLabel', 'Einfügen'));
+    rowTools.appendChild(kbtn('Strophe', () => wrapSel('verse')));
+    rowTools.appendChild(kbtn('Refrain', () => wrapSel('chorus')));
+    rowTools.appendChild(kbtn('Bridge', () => wrapSel('bridge')));
+    rowTools.appendChild(kbtn('Hinweis', () => insert('{comment: }', 10)));
+    rowTools.appendChild(kbtn('~ Übersetzung', () => {
+      const pos = ta.value.indexOf('\n', ta.selectionEnd);
+      const at = pos < 0 ? ta.value.length : pos;
+      ta.selectionStart = ta.selectionEnd = at;
+      insert('\n~');
+    }));
+    rowTools.appendChild(kbtn('[ ]', () => insert('[]', 1)));
+
+    bar.append(rowUsed, rowRoots, rowSuf, rowTools);
+    ta.addEventListener('input', drawUsed);
+    drawUsed();
+    return bar;
   }
 
   // ---------- Text einfügen („Akkorde über dem Text“) ----------
@@ -738,6 +843,214 @@
     setTimeout(() => fTitle.focus(), 50);
   }
 
+  // ---------- Notizen (Pencil) ----------
+  let notesCtl = null;
+  const notesKey = s => state.params.book ? 'b:' + state.params.book + ':' + s.id : 's:' + s.id;
+
+  function attachNotes(body, s) {
+    const key = notesKey(s);
+    const strokes = db.notes[key] ? db.notes[key] : [];
+    notesCtl = Notes.attach(body, strokes, () => {
+      if (strokes.length) db.notes[key] = strokes; else delete db.notes[key];
+      save();
+    });
+    notesCtl.setFingerDraw(!!db.settings.fingerDraw);
+    if (state.notesMode) { notesCtl.setActive(true); showPalette(); }
+  }
+
+  function setNotesMode(on) {
+    state.notesMode = on;
+    if (on) stopScroll();
+    if (notesCtl) notesCtl.setActive(on);
+    document.querySelectorAll('#topActions button').forEach(b => {
+      if (b.textContent === '✏︎ Notizen') b.classList.toggle('on', on);
+    });
+    if (on) showPalette(); else $('#notesPalette').classList.add('hidden');
+  }
+
+  const PEN_COLORS = [['#d32f2f', 'Rot'], ['#1565c0', 'Blau'], ['#222222', 'Schwarz'], ['#2e7d32', 'Grün']];
+  function showPalette() {
+    const p = $('#notesPalette');
+    p.innerHTML = '';
+    const mark = () => p.querySelectorAll('[data-tool]').forEach(b => {
+      const t = b.dataset.tool;
+      b.classList.toggle('on', t === 'pen:' + notesCtl.color && notesCtl.tool === 'pen' || t === notesCtl.tool && t !== 'pen');
+    });
+    PEN_COLORS.forEach(([c, name]) => {
+      const b = btn('', () => { notesCtl.setColor(c); mark(); }, 'swatch');
+      b.style.background = c; b.title = name; b.dataset.tool = 'pen:' + c;
+      p.appendChild(b);
+    });
+    const marker = btn('Marker', () => { notesCtl.setTool('marker'); mark(); }); marker.dataset.tool = 'marker';
+    const eraser = btn('Radierer', () => { notesCtl.setTool('eraser'); mark(); }); eraser.dataset.tool = 'eraser';
+    p.append(marker, eraser);
+    const finger = btn('☝︎ Finger zeichnet', () => {
+      db.settings.fingerDraw = !db.settings.fingerDraw; save();
+      notesCtl.setFingerDraw(db.settings.fingerDraw);
+      finger.classList.toggle('on', db.settings.fingerDraw);
+    }, db.settings.fingerDraw ? 'on' : '');
+    p.appendChild(finger);
+    p.appendChild(btn('↶', () => notesCtl.undo()));
+    p.appendChild(btn('Alles löschen', async () => {
+      if (await confirmBox('Alle Notizen löschen?', 'Alle Notizen dieses Songs werden entfernt (mit ↶ rückgängig zu machen).', 'Löschen')) notesCtl.clear();
+    }));
+    p.appendChild(btn('Fertig', () => setNotesMode(false), 'primary'));
+    p.classList.remove('hidden');
+    mark();
+  }
+
+  // ---------- Stimmgerät & Akkorderkennung ----------
+  let audioRaf = 0;
+  function stopAudio() {
+    cancelAnimationFrame(audioRaf);
+    if (window.AudioTools && AudioTools.running()) AudioTools.stop();
+  }
+  const STRINGS = [['E', 40], ['A', 45], ['D', 50], ['G', 55], ['B', 59], ['E', 64]]; // MIDI-Nummern
+  const midiToFreq = (m, a4) => a4 * Math.pow(2, (m - 69) / 12);
+  const pcName = pc => Chords.noteName(pc, Chords.COMMON, db.settings.notation);
+
+  function renderTools() {
+    const tab = state.params.tab || 'tuner';
+    setHeader(tab === 'tuner' ? 'Stimmgerät' : 'Akkord erkennen', [], back);
+
+    const tabs = el('div', 'tabs');
+    [['tuner', 'Stimmgerät'], ['chord', 'Akkord erkennen']].forEach(([k, l]) => {
+      tabs.appendChild(btn(l, () => { state.params.tab = k; AudioTools.resetChroma(); render(); }, tab === k ? 'on' : ''));
+    });
+    app.appendChild(tabs);
+
+    const panel = el('div', 'toolPanel');
+    app.appendChild(panel);
+
+    const startBox = el('div', 'empty');
+    const startBtn = btn('🎤 Mikrofon starten', async () => {
+      try {
+        await AudioTools.start();
+        startBox.remove();
+        tab === 'tuner' ? runTuner(panel) : runChord(panel);
+      } catch (e) {
+        startBox.querySelector('.err').textContent =
+          'Kein Zugriff aufs Mikrofon. Bitte erlauben (iPad: Einstellungen → Safari → Mikrofon). ' + (e.message || '');
+      }
+    }, 'primary');
+    startBox.appendChild(startBtn);
+    startBox.appendChild(el('p', 'err'));
+    if (AudioTools.running()) { tab === 'tuner' ? runTuner(panel) : runChord(panel); }
+    else panel.appendChild(startBox);
+  }
+
+  function runTuner(panel) {
+    const a4ctl = el('div', 'ctrl a4');
+    a4ctl.appendChild(el('span', 'ctrlLabel', 'Kammerton a¹'));
+    const a4val = el('span', 'ctrlValue', db.settings.a4 + ' Hz');
+    const setA4 = d => () => { db.settings.a4 = Math.min(450, Math.max(430, db.settings.a4 + d)); a4val.textContent = db.settings.a4 + ' Hz'; save(); };
+    a4ctl.append(btn('−', setA4(-1)), a4val, btn('+', setA4(1)));
+
+    const note = el('div', 'tunerNote', '–');
+    const oct = el('span', 'tunerOct');
+    const meter = el('div', 'tunerMeter');
+    const needle = el('div', 'tunerNeedle');
+    meter.appendChild(el('div', 'tunerZone'));
+    for (let c = -50; c <= 50; c += 10) {
+      const t = el('div', 'tick' + (c === 0 ? ' zero' : ''));
+      t.style.left = (50 + c) + '%';
+      meter.appendChild(t);
+    }
+    meter.appendChild(needle);
+    const cents = el('div', 'tunerCents', 'Spiel eine Saite an');
+    const strings = el('div', 'tunerStrings');
+    const sBtns = STRINGS.map(([n, m], i) => {
+      const b = el('div', 'tString', (i === 5 ? (db.settings.notation === 'de' ? 'e' : 'e') : (n === 'B' && db.settings.notation === 'de' ? 'H' : n)));
+      strings.appendChild(b);
+      return b;
+    });
+    panel.append(note, meter, cents, strings, a4ctl);
+    note.appendChild(oct);
+
+    const hist = [];
+    let frame = 0, lastSeen = 0;
+    const loop = () => {
+      audioRaf = requestAnimationFrame(loop);
+      if (frame++ % 2) return;
+      const p = AudioTools.pitch();
+      const now = performance.now();
+      if (!p || p.clarity < 0.85) {
+        if (now - lastSeen > 1200) {
+          note.firstChild.textContent = '–'; oct.textContent = '';
+          cents.textContent = 'Spiel eine Saite an';
+          needle.style.left = '50%'; needle.className = 'tunerNeedle';
+          sBtns.forEach(b => b.className = 'tString');
+          hist.length = 0;
+        }
+        return;
+      }
+      lastSeen = now;
+      hist.push(p.freq); if (hist.length > 5) hist.shift();
+      const f = [...hist].sort((a, b) => a - b)[Math.floor(hist.length / 2)];
+      const a4 = db.settings.a4;
+      const midi = 69 + 12 * Math.log2(f / a4);
+      const near = Math.round(midi);
+      const c = Math.round((midi - near) * 100);
+      note.firstChild.textContent = pcName(((near % 12) + 12) % 12);
+      oct.textContent = Math.floor(near / 12) - 1;
+      needle.style.left = (50 + Math.max(-50, Math.min(50, c))) + '%';
+      const ok = Math.abs(c) <= 5;
+      needle.className = 'tunerNeedle' + (ok ? ' ok' : '');
+      cents.textContent = f.toFixed(1) + ' Hz  ·  ' + (ok ? 'gestimmt ✓' : (c < 0 ? c + ' Cent – höher stimmen ↑' : '+' + c + ' Cent – tiefer stimmen ↓'));
+      // nächstliegende Gitarrensaite
+      let bi = 0, bd = 99;
+      STRINGS.forEach(([, m], i) => { const d = Math.abs(midi - m); if (d < bd) { bd = d; bi = i; } });
+      sBtns.forEach((b, i) => b.className = 'tString' + (i === bi && bd < 2.5 ? (ok && near === STRINGS[i][1] ? ' hit ok' : ' hit') : ''));
+    };
+    loop();
+    panel.appendChild(el('p', 'help', 'Saite einzeln anschlagen und ausklingen lassen. Grün = gestimmt (±5 Cent). Standardstimmung: E A D G ' + (db.settings.notation === 'de' ? 'H' : 'B') + ' e.'));
+  }
+
+  function runChord(panel) {
+    const big = el('div', 'chordBig', '–');
+    const alts = el('div', 'chordAlts');
+    const conf = el('div', 'confBar'); const confIn = el('div'); conf.appendChild(confIn);
+    const bars = el('div', 'chromaBars');
+    const barEls = [];
+    for (let i = 0; i < 12; i++) {
+      const col = el('div', 'cb');
+      const fill = el('div', 'cbFill');
+      col.appendChild(fill);
+      col.appendChild(el('span', '', pcName(i)));
+      bars.appendChild(col); barEls.push(fill);
+    }
+    panel.append(big, alts, conf, bars,
+      el('p', 'help', 'Akkord anschlagen und klingen lassen – die Anzeige braucht etwa eine Sekunde. ' +
+        'Tippe auf den Akkord für das Griffbild. Erkannt werden Dur, Moll, 7, m7, maj7, sus2, sus4 und dim. ' +
+        'Bei Kapo zeigt die App den klingenden Akkord, nicht den Griff.'));
+
+    const ctx = { germanB: false, shift: 0, table: Chords.COMMON, notation: db.settings.notation, defines: {} };
+    let shown = null, cand = null, candCount = 0, frame = 0;
+    const name = c => pcName(c.root) + c.suffix;
+    big.addEventListener('click', () => { if (shown) showDiagram(Chords.COMMON[shown.root] + shown.suffix, ctx); });
+
+    const loop = () => {
+      audioRaf = requestAnimationFrame(loop);
+      if (frame++ % 3) return;
+      const r = AudioTools.detectChord(db.settings.a4);
+      if (!r) return;
+      const mx = Math.max(...r.chroma) || 1;
+      r.chroma.forEach((v, i) => barEls[i].style.height = Math.round(100 * v / mx) + '%');
+      if (r.silent) return;
+      const b = r.best[0];
+      const key = b.root + b.suffix;
+      if (cand === key) candCount++; else { cand = key; candCount = 1; }
+      if (candCount >= 3 && b.score > 0.78) {
+        shown = b;
+        big.textContent = name(b);
+        alts.textContent = 'oder: ' + r.best.slice(1).map(name).join(', ');
+        const pct = Math.max(0, Math.min(100, Math.round((b.score - 0.7) / 0.28 * 100)));
+        confIn.style.width = pct + '%';
+      }
+    };
+    loop();
+  }
+
   // ---------- Export / Backup ----------
   const safeName = s => (s || 'Song').replace(/[\\/:*?"<>|#&']/g, '').replace(/\s+/g, ' ').trim();
   async function shareOrDownload(filename, text, mime) {
@@ -766,7 +1079,7 @@
   function exportBackup() {
     const d = new Date();
     const stamp = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
-    const data = { app: 'Songbook', version: 1, exported: d.toISOString(), songs: db.songs, songbooks: db.songbooks, settings: db.settings };
+    const data = { app: 'Songbook', version: 1, exported: d.toISOString(), songs: db.songs, songbooks: db.songbooks, notes: db.notes, settings: db.settings };
     shareOrDownload('Songbook-Backup-' + stamp + '.json', JSON.stringify(data, null, 1), 'application/json');
   }
 
@@ -790,6 +1103,7 @@
     if (r === 'replace') {
       db.songs = data.songs;
       db.songbooks = data.songbooks || [];
+      db.notes = data.notes || {};
       if (data.settings) db.settings = Object.assign(defaultSettings(), data.settings);
     } else {
       const ids = new Set(db.songs.map(s => s.id));
@@ -797,6 +1111,7 @@
       data.songs.forEach(s => { if (!ids.has(s.id)) { db.songs.push(s); n++; } });
       const bids = new Set(db.songbooks.map(b => b.id));
       (data.songbooks || []).forEach(b => { if (!bids.has(b.id)) db.songbooks.push(b); });
+      Object.entries(data.notes || {}).forEach(([k, v]) => { if (!db.notes[k]) db.notes[k] = v; });
       toast(n + ' Songs ergänzt');
     }
     save(); go('library', {}, false);
@@ -871,6 +1186,11 @@
     } else return;
     save(); render();
   }
+
+  // ---------- Kein Zoomen ----------
+  ['gesturestart', 'gesturechange', 'gestureend'].forEach(ev =>
+    document.addEventListener(ev, e => e.preventDefault(), { passive: false }));
+  document.addEventListener('touchmove', e => { if (e.touches.length > 1) e.preventDefault(); }, { passive: false });
 
   // ---------- Start ----------
   if ('serviceWorker' in navigator) {
