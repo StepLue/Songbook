@@ -5,27 +5,50 @@
   let ctx = null, stream = null, pitchAn = null, specAn = null;
   let timeBuf = null, freqBuf = null;
 
-  async function start() {
-    if (ctx) return;
+  // Wichtig fürs iPad: Der AudioContext muss direkt im Antippen entstehen und
+  // fortgesetzt werden – erst danach darf auf die Mikrofonfreigabe gewartet werden.
+  function start() {
+    if (ctx && stream) return Promise.resolve();
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      throw new Error('Dieser Browser erlaubt keinen Mikrofonzugriff.');
+      return Promise.reject(new Error('Dieser Browser erlaubt keinen Mikrofonzugriff.'));
     }
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
-    });
     const AC = window.AudioContext || window.webkitAudioContext;
-    ctx = new AC();
-    if (ctx.state === 'suspended') await ctx.resume();
-    const src = ctx.createMediaStreamSource(stream);
-    pitchAn = ctx.createAnalyser();
-    pitchAn.fftSize = 4096;
-    specAn = ctx.createAnalyser();
-    specAn.fftSize = 16384;
-    specAn.smoothingTimeConstant = 0.5;
-    src.connect(pitchAn);
-    src.connect(specAn);
-    timeBuf = new Float32Array(pitchAn.fftSize);
-    freqBuf = new Float32Array(specAn.frequencyBinCount);
+    if (!ctx) ctx = new AC();
+    const resumed = ctx.resume().catch(() => {});
+    return navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    }).then(s => {
+      stream = s;
+      const src = ctx.createMediaStreamSource(stream);
+      pitchAn = ctx.createAnalyser();
+      pitchAn.fftSize = 4096;
+      specAn = ctx.createAnalyser();
+      specAn.fftSize = 16384;
+      specAn.smoothingTimeConstant = 0.5;
+      // stumm an den Ausgang hängen, damit Safari die Analyse sicher laufen lässt
+      const mute = ctx.createGain();
+      mute.gain.value = 0;
+      src.connect(pitchAn);
+      src.connect(specAn);
+      pitchAn.connect(mute);
+      mute.connect(ctx.destination);
+      timeBuf = new Float32Array(pitchAn.fftSize);
+      freqBuf = new Float32Array(specAn.frequencyBinCount);
+      return Promise.race([resumed, new Promise(r => setTimeout(r, 800))]);
+    }).catch(e => { stop(); throw e; });
+  }
+
+  // Fortsetzen nach Unterbrechung (z. B. App gewechselt) – muss aus einem Antippen kommen
+  function resume() { if (ctx) return ctx.resume().catch(() => {}); return Promise.resolve(); }
+  const contextState = () => ctx ? ctx.state : 'closed';
+
+  // Eingangspegel 0–1 (für die Anzeige)
+  function level() {
+    if (!pitchAn) return 0;
+    pitchAn.getFloatTimeDomainData(timeBuf);
+    let rms = 0;
+    for (let i = 0; i < timeBuf.length; i++) rms += timeBuf[i] * timeBuf[i];
+    return Math.sqrt(rms / timeBuf.length);
   }
 
   function stop() {
@@ -34,7 +57,7 @@
     ctx = stream = pitchAn = specAn = null;
   }
 
-  const running = () => !!ctx;
+  const running = () => !!(ctx && stream);
 
   // ---------- Tonhöhe (YIN) ----------
   function pitch() {
@@ -44,7 +67,7 @@
     let rms = 0;
     for (let i = 0; i < timeBuf.length; i++) rms += timeBuf[i] * timeBuf[i];
     rms = Math.sqrt(rms / timeBuf.length);
-    if (rms < 0.008) return null; // zu leise
+    if (rms < 0.003) return null; // zu leise
 
     const minLag = Math.floor(sr / 1100), maxLag = Math.floor(sr / 65);
     const W = timeBuf.length - maxLag;
@@ -155,5 +178,5 @@
     return { silent: false, best: scored.slice(0, 3), chroma: chromaAvg };
   }
 
-  global.AudioTools = { start, stop, running, pitch, detectChord, resetChroma };
+  global.AudioTools = { start, stop, running, pitch, detectChord, resetChroma, resume, contextState, level };
 })(window);

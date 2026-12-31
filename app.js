@@ -459,6 +459,7 @@
   function releaseWake() { if (wake) { wake.release().catch(() => {}); wake = null; } }
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && state.view === 'song') { wake = null; keepAwake(); }
+    if (document.visibilityState === 'visible' && state.view === 'tools') AudioTools.resume();
   });
 
   // ---------- Blätterpedal / Tastatur ----------
@@ -923,20 +924,46 @@
     app.appendChild(panel);
 
     const startBox = el('div', 'empty');
-    const startBtn = btn('🎤 Mikrofon starten', async () => {
-      try {
-        await AudioTools.start();
+    const startBtn = btn('🎤 Mikrofon starten', () => {
+      startBtn.disabled = true;
+      startBtn.textContent = 'Mikrofon wird gestartet …';
+      // kein await davor – das iPad verlangt den Start direkt im Antippen
+      AudioTools.start().then(() => {
         startBox.remove();
         tab === 'tuner' ? runTuner(panel) : runChord(panel);
-      } catch (e) {
+      }).catch(e => {
+        startBtn.disabled = false;
+        startBtn.textContent = '🎤 Mikrofon starten';
         startBox.querySelector('.err').textContent =
-          'Kein Zugriff aufs Mikrofon. Bitte erlauben (iPad: Einstellungen → Safari → Mikrofon). ' + (e.message || '');
-      }
+          'Kein Zugriff aufs Mikrofon. Bitte erlauben: iPad-Einstellungen → Apps → Safari → Mikrofon → „Fragen“ oder „Erlauben“. (' + (e.name || '') + ' ' + (e.message || '') + ')';
+      });
     }, 'primary');
     startBox.appendChild(startBtn);
     startBox.appendChild(el('p', 'err'));
     if (AudioTools.running()) { tab === 'tuner' ? runTuner(panel) : runChord(panel); }
     else panel.appendChild(startBox);
+  }
+
+  // Pegelanzeige + Hinweis, falls das iPad die Audioverarbeitung angehalten hat
+  function levelBox() {
+    const box = el('div', 'levelBox');
+    box.appendChild(el('span', 'ctrlLabel', 'Mikrofon'));
+    const bar = el('div', 'levelBar'); const fill = el('div'); bar.appendChild(fill);
+    box.appendChild(bar);
+    const warn = btn('▶ Antippen zum Fortsetzen', () => AudioTools.resume(), 'danger');
+    warn.classList.add('hidden');
+    box.appendChild(warn);
+    let frames = 0;
+    const tick = () => {
+      if (!box.isConnected && frames++ > 2) return; // Ansicht verlassen
+      requestAnimationFrame(tick);
+      if (!box.isConnected) return;
+      const lv = AudioTools.level();
+      fill.style.width = Math.min(100, Math.round(Math.sqrt(lv) * 220)) + '%';
+      warn.classList.toggle('hidden', AudioTools.contextState() === 'running');
+    };
+    tick();
+    return box;
   }
 
   function runTuner(panel) {
@@ -964,7 +991,7 @@
       strings.appendChild(b);
       return b;
     });
-    panel.append(note, meter, cents, strings, a4ctl);
+    panel.append(note, meter, cents, strings, levelBox(), a4ctl);
     note.appendChild(oct);
 
     const hist = [];
@@ -974,7 +1001,7 @@
       if (frame++ % 2) return;
       const p = AudioTools.pitch();
       const now = performance.now();
-      if (!p || p.clarity < 0.85) {
+      if (!p || p.clarity < 0.8) {
         if (now - lastSeen > 1200) {
           note.firstChild.textContent = '–'; oct.textContent = '';
           cents.textContent = 'Spiel eine Saite an';
@@ -1019,7 +1046,7 @@
       col.appendChild(el('span', '', pcName(i)));
       bars.appendChild(col); barEls.push(fill);
     }
-    panel.append(big, alts, conf, bars,
+    panel.append(big, alts, conf, bars, levelBox(),
       el('p', 'help', 'Akkord anschlagen und klingen lassen – die Anzeige braucht etwa eine Sekunde. ' +
         'Tippe auf den Akkord für das Griffbild. Erkannt werden Dur, Moll, 7, m7, maj7, sus2, sus4 und dim. ' +
         'Bei Kapo zeigt die App den klingenden Akkord, nicht den Griff.'));
