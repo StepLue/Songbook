@@ -135,47 +135,51 @@
   let chromaAvg = new Float32Array(12);
   function resetChroma() { chromaAvg = new Float32Array(12); }
 
+  // Chroma: Stärke der 12 Tonklassen. Nur deutliche Spitzen (max. 40 dB unter der
+  // lautesten) zählen – dadurch unabhängig von der absoluten Lautstärke.
   function chroma(a4) {
     if (!specAn) return null;
     specAn.getFloatFrequencyData(freqBuf);
     const sr = ctx.sampleRate, n = specAn.fftSize;
+    const lo = Math.ceil(70 * n / sr), hi = Math.min(freqBuf.length - 2, Math.floor(1800 * n / sr));
+    let maxDb = -Infinity;
+    for (let i = lo; i <= hi; i++) if (freqBuf[i] > maxDb) maxDb = freqBuf[i];
     const c = new Float32Array(12);
-    let energy = 0;
-    for (let i = 1; i < freqBuf.length; i++) {
+    if (!isFinite(maxDb)) return c;
+    const floor = maxDb - 40;
+    for (let i = lo; i <= hi; i++) {
+      const db = freqBuf[i];
+      if (db < floor || db < freqBuf[i - 1] || db < freqBuf[i + 1]) continue;
       const f = i * sr / n;
-      if (f < 70) continue;
-      if (f > 1800) break;
-      const mag = Math.pow(10, freqBuf[i] / 20);
-      // nur lokale Spitzen zählen
-      if (freqBuf[i] < freqBuf[i - 1] || freqBuf[i] < freqBuf[i + 1]) continue;
       const midi = 69 + 12 * Math.log2(f / a4);
       const near = Math.round(midi);
       if (Math.abs(midi - near) > 0.4) continue;
-      const w = f < 300 ? 1.0 : 0.8;
-      c[((near % 12) + 12) % 12] += mag * w;
-      energy += mag;
+      const mag = Math.pow(10, (db - maxDb) / 20); // relativ zur lautesten Spitze
+      c[((near % 12) + 12) % 12] += mag * (f < 330 ? 1.0 : 0.75);
     }
-    return { c, energy };
+    return c;
   }
 
   // Liefert die besten Akkorde (Wurzel als Tonhöhe 0–11, englischer Zusatz)
   function detectChord(a4) {
-    const ch = chroma(a4 || 440);
-    if (!ch) return null;
-    if (ch.energy < 0.02) {
-      for (let k = 0; k < 12; k++) chromaAvg[k] *= 0.9;
-      return { silent: true, chroma: chromaAvg };
+    if (!specAn) return null;
+    const lv = level();
+    if (lv < 0.003) {
+      for (let k = 0; k < 12; k++) chromaAvg[k] *= 0.92;
+      return { silent: true, level: lv, chroma: chromaAvg };
     }
-    let n = 0; for (let k = 0; k < 12; k++) n += ch.c[k] * ch.c[k];
-    n = Math.sqrt(n) || 1;
-    for (let k = 0; k < 12; k++) chromaAvg[k] = chromaAvg[k] * 0.75 + (ch.c[k] / n) * 0.25;
+    const c = chroma(a4 || 440);
+    let n = 0; for (let k = 0; k < 12; k++) n += c[k] * c[k];
+    n = Math.sqrt(n);
+    if (!n) return { silent: true, level: lv, chroma: chromaAvg };
+    for (let k = 0; k < 12; k++) chromaAvg[k] = chromaAvg[k] * 0.7 + (c[k] / n) * 0.3;
     let m = 0; for (let k = 0; k < 12; k++) m += chromaAvg[k] * chromaAvg[k];
     m = Math.sqrt(m) || 1;
     const scored = TEMPLATES.map(t => {
-      let s = 0; for (let k = 0; k < 12; k++) s += t.v[k] * chromaAvg[k] / m;
-      return { root: t.root, suffix: t.suffix, score: s * t.prior };
+      let sc = 0; for (let k = 0; k < 12; k++) sc += t.v[k] * chromaAvg[k] / m;
+      return { root: t.root, suffix: t.suffix, score: sc * t.prior };
     }).sort((a, b) => b.score - a.score);
-    return { silent: false, best: scored.slice(0, 3), chroma: chromaAvg };
+    return { silent: false, level: lv, best: scored.slice(0, 3), chroma: chromaAvg };
   }
 
   global.AudioTools = { start, stop, running, pitch, detectChord, resetChroma, resume, contextState, level };

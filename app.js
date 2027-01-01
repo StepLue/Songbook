@@ -1034,8 +1034,23 @@
   }
 
   function runChord(panel) {
+    // Kapo-Einstellung: Griff = klingender Akkord − Kapo
+    const capoCtl = el('div', 'ctrl a4');
+    capoCtl.appendChild(el('span', 'ctrlLabel', 'Ich spiele mit Kapo'));
+    const capoVal = el('span', 'ctrlValue');
+    const capoTxt = () => { const c = db.settings.detectCapo || 0; capoVal.textContent = c ? c + '. Bund' : 'ohne'; };
+    const setCapo = d => () => {
+      db.settings.detectCapo = Math.min(11, Math.max(0, (db.settings.detectCapo || 0) + d));
+      save(); capoTxt(); if (shown) show(shown, lastAlts);
+    };
+    capoCtl.append(btn('−', setCapo(-1)), capoVal, btn('+', setCapo(1)));
+    capoTxt();
+
+    const lbl = el('div', 'chordLbl');
     const big = el('div', 'chordBig', '–');
+    const sound = el('div', 'chordSound');
     const alts = el('div', 'chordAlts');
+    const status = el('div', 'chordStatus', 'Akkord anschlagen …');
     const conf = el('div', 'confBar'); const confIn = el('div'); conf.appendChild(confIn);
     const bars = el('div', 'chromaBars');
     const barEls = [];
@@ -1046,15 +1061,36 @@
       col.appendChild(el('span', '', pcName(i)));
       bars.appendChild(col); barEls.push(fill);
     }
-    panel.append(big, alts, conf, bars, levelBox(),
-      el('p', 'help', 'Akkord anschlagen und klingen lassen – die Anzeige braucht etwa eine Sekunde. ' +
+    panel.append(capoCtl, lbl, big, sound, alts, conf, status, bars, levelBox(),
+      el('p', 'help', 'Akkord kräftig anschlagen und klingen lassen – nach etwa einer Sekunde steht er da. ' +
         'Tippe auf den Akkord für das Griffbild. Erkannt werden Dur, Moll, 7, m7, maj7, sus2, sus4 und dim. ' +
-        'Bei Kapo zeigt die App den klingenden Akkord, nicht den Griff.'));
+        'Die Balken zeigen, welche Töne gerade gehört werden.'));
 
     const ctx = { germanB: false, shift: 0, table: Chords.COMMON, notation: db.settings.notation, defines: {} };
-    let shown = null, cand = null, candCount = 0, frame = 0;
+    let shown = null, lastAlts = [], cand = null, candCount = 0, frame = 0;
+    const capo = () => db.settings.detectCapo || 0;
+    const grip = c => ({ root: (c.root - capo() + 12) % 12, suffix: c.suffix });
     const name = c => pcName(c.root) + c.suffix;
-    big.addEventListener('click', () => { if (shown) showDiagram(Chords.COMMON[shown.root] + shown.suffix, ctx); });
+
+    function show(b, others) {
+      shown = b; lastAlts = others;
+      if (capo()) {
+        lbl.textContent = 'Griff';
+        big.textContent = name(grip(b));
+        sound.textContent = 'klingt: ' + name(b);
+        alts.textContent = others.length ? 'oder Griff: ' + others.map(o => name(grip(o))).join(', ') : '';
+      } else {
+        lbl.textContent = '';
+        big.textContent = name(b);
+        sound.textContent = '';
+        alts.textContent = others.length ? 'oder: ' + others.map(name).join(', ') : '';
+      }
+    }
+    big.addEventListener('click', () => {
+      if (!shown) return;
+      const g = capo() ? grip(shown) : shown;
+      showDiagram(Chords.COMMON[g.root] + g.suffix, ctx);
+    });
 
     const loop = () => {
       audioRaf = requestAnimationFrame(loop);
@@ -1063,15 +1099,14 @@
       if (!r) return;
       const mx = Math.max(...r.chroma) || 1;
       r.chroma.forEach((v, i) => barEls[i].style.height = Math.round(100 * v / mx) + '%');
-      if (r.silent) return;
+      if (r.silent) { status.textContent = 'zu leise – Akkord anschlagen …'; return; }
       const b = r.best[0];
       const key = b.root + b.suffix;
       if (cand === key) candCount++; else { cand = key; candCount = 1; }
-      if (candCount >= 3 && b.score > 0.78) {
-        shown = b;
-        big.textContent = name(b);
-        alts.textContent = 'oder: ' + r.best.slice(1).map(name).join(', ');
-        const pct = Math.max(0, Math.min(100, Math.round((b.score - 0.7) / 0.28 * 100)));
+      const pct = Math.max(0, Math.min(100, Math.round((b.score - 0.55) / 0.4 * 100)));
+      status.textContent = candCount >= 2 && b.score > 0.62 ? '' : 'höre zu …';
+      if (candCount >= 2 && b.score > 0.62) {
+        show(b, r.best.slice(1));
         confIn.style.width = pct + '%';
       }
     };
