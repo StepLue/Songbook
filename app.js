@@ -141,7 +141,7 @@
       btn('Importieren', () => $('#fileInput').click()),
       btn('Text einfügen', () => go('paste')),
       btn('+ Song', () => go('editor', { id: null })),
-      btn('Stimmgerät', () => go('tools', { tab: 'tuner' })),
+      btn('Werkzeuge', () => go('tools', { tab: state.lastTool || 'tuner' })),
       btn('⚙︎', openSettings)
     ]);
 
@@ -296,7 +296,7 @@
       btn('A−', () => { db.settings.fontSize = Math.max(12, db.settings.fontSize - 2); save(); applySettings(); }),
       btn('A+', () => { db.settings.fontSize = Math.min(44, db.settings.fontSize + 2); save(); applySettings(); }),
       btn('✏︎ Notizen', () => setNotesMode(!state.notesMode), state.notesMode ? 'on' : ''),
-      btn('Stimmgerät', () => go('tools', { tab: 'tuner' })),
+      btn('Werkzeuge', () => go('tools', { tab: state.lastTool || 'tuner' })),
       btn('+ Songbook', () => addToSongbook(s)),
       btn('Bearbeiten', () => go('editor', { id: s.id }))
     );
@@ -912,16 +912,20 @@
 
   function renderTools() {
     const tab = state.params.tab || 'tuner';
-    setHeader(tab === 'tuner' ? 'Stimmgerät' : 'Akkord erkennen', [], back);
+    const TABS = [['tuner', 'Stimmgerät'], ['chord', 'Akkord hören'], ['grip', 'Griff bestimmen']];
+    setHeader(TABS.find(t => t[0] === tab)[1], [], back);
 
     const tabs = el('div', 'tabs');
-    [['tuner', 'Stimmgerät'], ['chord', 'Akkord erkennen']].forEach(([k, l]) => {
-      tabs.appendChild(btn(l, () => { state.params.tab = k; AudioTools.resetChroma(); render(); }, tab === k ? 'on' : ''));
+    TABS.forEach(([k, l]) => {
+      tabs.appendChild(btn(l, () => { state.params.tab = k; state.lastTool = k; AudioTools.resetChroma(); render(); }, tab === k ? 'on' : ''));
     });
     app.appendChild(tabs);
 
     const panel = el('div', 'toolPanel');
     app.appendChild(panel);
+
+    // Griff bestimmen braucht kein Mikrofon
+    if (tab === 'grip') { stopAudio(); runGrip(panel); return; }
 
     const startBox = el('div', 'empty');
     const startBtn = btn('🎤 Mikrofon starten', () => {
@@ -1111,6 +1115,126 @@
       }
     };
     loop();
+  }
+
+  // ---------- Griff bestimmen (manuell) ----------
+  // frets: null = nicht gespielt, 0 = leer, n = Bund (gezählt ab Kapo)
+  const grip = { frets: [0, 0, 0, 0, 0, 0], start: 1 };
+  const OPEN_MIDI = [40, 45, 50, 55, 59, 64];
+
+  function runGrip(panel) {
+    const capoCtl = el('div', 'ctrl a4');
+    capoCtl.appendChild(el('span', 'ctrlLabel', 'Kapo'));
+    const capoVal = el('span', 'ctrlValue');
+    const capo = () => db.settings.detectCapo || 0;
+    capoCtl.append(
+      btn('−', () => { db.settings.detectCapo = Math.max(0, capo() - 1); save(); update(); }),
+      capoVal,
+      btn('+', () => { db.settings.detectCapo = Math.min(11, capo() + 1); save(); update(); }));
+
+    const posCtl = el('div', 'ctrl a4');
+    posCtl.appendChild(el('span', 'ctrlLabel', 'Lage'));
+    const posVal = el('span', 'ctrlValue');
+    posCtl.append(
+      btn('−', () => { grip.start = Math.max(1, grip.start - 1); update(); }),
+      posVal,
+      btn('+', () => { grip.start = Math.min(12, grip.start + 1); update(); }));
+
+    const ctlRow = el('div', 'gripCtls');
+    ctlRow.append(capoCtl, posCtl);
+
+    const lbl = el('div', 'chordLbl');
+    const big = el('div', 'chordBig');
+    const sound = el('div', 'chordSound');
+    const alts = el('div', 'chordAlts');
+    const board = el('div', 'gripBoard');
+    const notesRow = el('div', 'gripNotes');
+    const resetRow = el('div', 'btnRow gripReset');
+    resetRow.append(
+      btn('Alle Saiten leer', () => { grip.frets = [0, 0, 0, 0, 0, 0]; update(); }),
+      btn('Alle Saiten ×', () => { grip.frets = [null, null, null, null, null, null]; update(); }));
+
+    const result = el('div', 'gripResult');
+    result.append(lbl, big, sound, alts);
+    const layout = el('div', 'gripLayout');
+    const left = el('div', 'gripLeft'); left.append(board, notesRow);
+    layout.append(left, result);
+    panel.append(ctlRow, layout, resetRow,
+      el('p', 'help', 'Bund antippen = Finger setzen, nochmal antippen = wieder leer. Über dem Sattel antippen: ○ leer ↔ × nicht gespielt. ' +
+        'Bei Kapo zählen die Bünde ab dem Kapo – so wie du greifst. „Lage“ verschiebt den sichtbaren Ausschnitt für höhere Griffe.'));
+
+    const W = 330, x0 = 40, dx = 50, yTop = 34, yNut = 64, dy = 58, N = 5;
+    function drawBoard() {
+      let s = `<svg viewBox="0 0 ${W} ${yNut + N * dy + 12}" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,sans-serif">`;
+      if (grip.start === 1) s += `<rect x="${x0 - 3}" y="${yNut - 7}" width="${dx * 5 + 6}" height="7" fill="#222"/>`;
+      else s += `<text x="${x0 - 16}" y="${yNut + dy / 2 + 6}" font-size="17" text-anchor="end" fill="#444">${grip.start}</text>`;
+      for (let k = 0; k <= N; k++) s += `<line x1="${x0}" y1="${yNut + k * dy}" x2="${x0 + dx * 5}" y2="${yNut + k * dy}" stroke="#999" stroke-width="2"/>`;
+      for (let i = 0; i < 6; i++) s += `<line x1="${x0 + i * dx}" y1="${yNut}" x2="${x0 + i * dx}" y2="${yNut + N * dy}" stroke="#555" stroke-width="${2.8 - i * 0.3}"/>`;
+      [3, 5, 7, 9, 12].forEach(m => {
+        const k = m - grip.start;
+        if (k >= 0 && k < N) s += `<circle cx="${x0 + dx * 2.5}" cy="${yNut + (k + 0.5) * dy}" r="5" fill="#ddd"/>`;
+      });
+      grip.frets.forEach((f, i) => {
+        const x = x0 + i * dx;
+        if (f === null) s += `<text x="${x}" y="${yTop + 8}" font-size="26" text-anchor="middle" fill="#c62828">×</text>`;
+        else if (f === 0) s += `<circle cx="${x}" cy="${yTop}" r="10" fill="none" stroke="#333" stroke-width="2.5"/>`;
+        else if (f >= grip.start && f < grip.start + N) s += `<circle cx="${x}" cy="${yNut + (f - grip.start + 0.5) * dy}" r="17" fill="var(--chord)"/>`;
+        else s += `<text x="${x}" y="${yTop + 7}" font-size="15" text-anchor="middle" fill="var(--chord)">${f}</text>`;
+        // Trefferflächen
+        s += `<rect data-s="${i}" data-f="top" x="${x - dx / 2}" y="0" width="${dx}" height="${yNut - 4}" fill="transparent"/>`;
+        for (let k = 0; k < N; k++) s += `<rect data-s="${i}" data-f="${grip.start + k}" x="${x - dx / 2}" y="${yNut + k * dy}" width="${dx}" height="${dy}" fill="transparent"/>`;
+      });
+      board.innerHTML = s + '</svg>';
+    }
+    board.addEventListener('click', e => {
+      const r = e.target.closest('rect[data-s]');
+      if (!r) return;
+      const i = +r.dataset.s, f = r.dataset.f;
+      const cur = grip.frets[i];
+      if (f === 'top') grip.frets[i] = cur === 0 ? null : 0;
+      else grip.frets[i] = cur === +f ? 0 : +f;
+      update();
+    });
+
+    const fmt = c => Chords.format(c, Chords.COMMON, db.settings.notation);
+    function update() {
+      capoVal.textContent = capo() ? capo() + '. Bund' : 'ohne';
+      posVal.textContent = grip.start + '. Bund';
+      drawBoard();
+      // Töne des Griffs (ohne Kapo) und klingend (mit Kapo)
+      const midi = grip.frets.map((f, i) => f === null ? null : OPEN_MIDI[i] + f);
+      notesRow.innerHTML = '';
+      midi.forEach(m => notesRow.appendChild(el('span', '', m === null ? '–' : pcName((m + capo()) % 12))));
+      const played = midi.filter(m => m !== null);
+      if (played.length < 2) {
+        lbl.textContent = ''; big.textContent = '–'; sound.textContent = '';
+        alts.textContent = 'Mindestens zwei Saiten spielen';
+        return;
+      }
+      const bass = Math.min(...played) % 12;
+      const found = Chords.identify(played.map(m => m % 12), bass);
+      if (!found.length) {
+        lbl.textContent = ''; big.textContent = '?';
+        sound.textContent = '';
+        alts.textContent = 'Kein bekannter Akkord';
+        return;
+      }
+      const best = found[0];
+      const seen = new Set([fmt(best)]);
+      const others = found.slice(1).map(fmt).filter(n => !seen.has(n) && seen.add(n)).slice(0, 3);
+      if (capo()) {
+        lbl.textContent = 'Griff';
+        big.textContent = fmt(best);
+        sound.textContent = 'klingt: ' + fmt(Chords.shiftChord(best, capo()));
+        alts.textContent = others.length ? 'auch deutbar als: ' + others.join(', ') : '';
+      } else {
+        lbl.textContent = 'Akkord';
+        big.textContent = fmt(best);
+        sound.textContent = '';
+        alts.textContent = others.length ? 'auch deutbar als: ' + others.join(', ') : '';
+      }
+    }
+    update();
   }
 
   // ---------- Export / Backup ----------

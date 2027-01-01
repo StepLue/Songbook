@@ -219,3 +219,13 @@ input, textarea, select { font-size: 16px; }
 .chordLbl { font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; min-height: 1.2em; margin-top: 10px; }
 .chordSound { font-size: 20px; color: var(--text); min-height: 1.3em; }
 .chordStatus { font-size: 14px; color: var(--muted); min-height: 1.3em; margin-bottom: 8px; }
+
+/* Griff bestimmen */
+.gripCtls { display: flex; justify-content: center; gap: 24px; flex-wrap: wrap; margin-bottom: 10px; }
+.gripLayout { display: flex; justify-content: center; align-items: center; gap: 30px; flex-wrap: wrap; }
+.gripLeft { width: 330px; max-width: 100%; }
+.gripBoard svg { width: 100%; height: auto; display: block; cursor: pointer; }
+.gripNotes { display: grid; grid-template-columns: repeat(6, 50px); margin-left: 15px; font-size: 14px; color: var(--muted); text-align: center; }
+.gripResult { min-width: 240px; text-align: center; }
+.gripResult .chordBig { cursor: default; }
+.gripReset { justify-content: center; }
